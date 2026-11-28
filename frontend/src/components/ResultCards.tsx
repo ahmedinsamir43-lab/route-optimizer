@@ -11,17 +11,17 @@ import {
 import type { OptimizeResponse } from "@/lib/types";
 
 const TONE = {
-  good: "text-emerald-700",
-  bad: "text-rose-700",
-  neutral: "text-slate-700",
+  good: "text-good",
+  bad: "text-bad",
+  neutral: "text-fg-muted",
 } as const;
 
 function KpiCard({ label, value, before }: { label: string; value: string; before: string }) {
   return (
-    <div className="rounded-xl border border-slate-200 bg-white p-3">
-      <p className="text-xs font-medium tracking-wide text-slate-500 uppercase">{label}</p>
-      <p className="mt-1 text-xl font-semibold text-slate-900 tabular-nums">{value}</p>
-      <p className="mt-0.5 text-xs text-slate-500 tabular-nums">vorher: {before}</p>
+    <div className="rounded-xl border border-line bg-surface p-3">
+      <p className="text-xs font-medium tracking-wide text-fg-subtle uppercase">{label}</p>
+      <p className="mt-1 text-xl font-semibold text-fg tabular-nums">{value}</p>
+      <p className="mt-0.5 text-xs text-fg-subtle tabular-nums">vorher: {before}</p>
     </div>
   );
 }
@@ -44,15 +44,15 @@ function SavingCard({
   return (
     <div
       className={`rounded-xl border p-3 ${
-        highlight ? "border-emerald-300 bg-emerald-50" : "border-slate-200 bg-white"
+        highlight ? "border-good-line bg-good-soft" : "border-line bg-surface"
       }`}
     >
-      <p className="text-xs font-medium tracking-wide text-slate-500 uppercase">{label}</p>
+      <p className="text-xs font-medium tracking-wide text-fg-subtle uppercase">{label}</p>
       <p className={`mt-1 text-xl font-semibold tabular-nums ${TONE[tone]}`}>
         {prefix}
         {text}
       </p>
-      {detail && <p className="mt-0.5 text-xs text-slate-500 tabular-nums">{detail}</p>}
+      {detail && <p className="mt-0.5 text-xs text-fg-subtle tabular-nums">{detail}</p>}
     </div>
   );
 }
@@ -111,7 +111,7 @@ export function ResultCards({ result }: { result: OptimizeResponse }) {
           highlight={savingTone(s.total_cost_eur) === "good"}
         />
       </div>
-      <p className="text-xs text-slate-500">
+      <p className="text-xs text-fg-subtle">
         Vergleich auf Basis der Distanz-/Zeitmatrix (Live-Verkehr) zwischen eingegebener und
         optimierter Reihenfolge. Aufenthaltszeiten gesamt: {formatDuration(p.service_minutes)}.
       </p>

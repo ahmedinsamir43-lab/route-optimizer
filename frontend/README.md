@@ -1,7 +1,7 @@
 # Frontend der Routenoptimierung
 
 Next.js (App Router, TypeScript, Tailwind CSS) mit `@vis.gl/react-google-maps`.
-Einrichtung, Start und Architektur: siehe [`../README.md`](../README.md).
+Einrichtung, Start, Betrieb und Architektur: siehe [`../README.md`](../README.md).
 
 ```bash
 npm install

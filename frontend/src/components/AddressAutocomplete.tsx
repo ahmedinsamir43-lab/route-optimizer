@@ -142,13 +142,13 @@ export function AddressAutocomplete({ value, placeholder, ariaLabel, onChange }:
         onKeyDown={onKeyDown}
         onFocus={() => suggestions.length > 0 && setOpen(true)}
         onBlur={() => setTimeout(() => setOpen(false), 150)}
-        className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-500 focus:ring-2 focus:ring-blue-200 focus:outline-none"
+        className="w-full rounded-md border border-line-strong bg-surface px-2.5 py-1.5 text-sm text-fg placeholder:text-fg-subtle focus:border-accent focus:ring-2 focus:ring-accent/30 focus:outline-none"
       />
       {expanded && (
         <ul
           id={listId}
           role="listbox"
-          className="absolute z-30 mt-1 max-h-64 w-full overflow-auto rounded-md border border-slate-200 bg-white py-1 text-sm shadow-lg"
+          className="absolute z-30 mt-1 max-h-64 w-full overflow-auto rounded-md border border-line bg-surface py-1 text-sm shadow-lg"
         >
           {suggestions.map((s, i) => (
             <li
@@ -160,10 +160,10 @@ export function AddressAutocomplete({ value, placeholder, ariaLabel, onChange }:
                 e.preventDefault();
                 void select(s);
               }}
-              className={`cursor-pointer px-3 py-1.5 ${i === active ? "bg-blue-50" : "hover:bg-slate-50"}`}
+              className={`cursor-pointer px-3 py-1.5 ${i === active ? "bg-accent-soft" : "hover:bg-surface-2"}`}
             >
-              <span className="font-medium text-slate-900">{s.main}</span>
-              {s.secondary && <span className="ml-1 text-slate-500">{s.secondary}</span>}
+              <span className="font-medium text-fg">{s.main}</span>
+              {s.secondary && <span className="ml-1 text-fg-subtle">{s.secondary}</span>}
             </li>
           ))}
         </ul>

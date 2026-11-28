@@ -72,8 +72,8 @@ function StopRow({
     <li
       ref={setNodeRef}
       style={{ transform: CSS.Transform.toString(transform), transition }}
-      className={`flex items-center gap-2 rounded-lg border bg-white p-2 ${
-        isDragging ? "z-20 border-blue-400 shadow-lg" : "border-slate-200"
+      className={`flex items-center gap-2 rounded-lg border bg-surface p-2 ${
+        isDragging ? "z-20 border-accent shadow-lg" : "border-line"
       }`}
     >
       <button
@@ -82,7 +82,7 @@ function StopRow({
         {...attributes}
         {...listeners}
         aria-label={`${badge.title} verschieben`}
-        className="cursor-grab touch-none rounded px-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600 active:cursor-grabbing"
+        className="cursor-grab touch-none rounded px-1 text-fg-subtle hover:bg-surface-2 hover:text-fg-muted active:cursor-grabbing"
       >
         <svg width="12" height="18" viewBox="0 0 12 18" fill="currentColor" aria-hidden>
           {[3, 9, 15].map((y) => (
@@ -106,7 +106,7 @@ function StopRow({
         onChange={(address, placeId) => onUpdate({ address, placeId })}
       />
       <label
-        className="flex shrink-0 items-center gap-1 text-xs text-slate-500"
+        className="flex shrink-0 items-center gap-1 text-xs text-fg-subtle"
         title="Aufenthaltsdauer"
       >
         <input
@@ -118,7 +118,7 @@ function StopRow({
           aria-label={`Aufenthaltsdauer ${badge.title} in Minuten`}
           value={Number.isFinite(stop.serviceMinutes) ? stop.serviceMinutes : ""}
           onChange={(e) => onUpdate({ serviceMinutes: Math.max(0, e.target.valueAsNumber || 0) })}
-          className="w-14 rounded-md border border-slate-300 px-1.5 py-1.5 text-right text-sm text-slate-900 focus:border-blue-500 focus:ring-2 focus:ring-blue-200 focus:outline-none"
+          className="w-14 rounded-md border border-line-strong px-1.5 py-1.5 text-right text-sm text-fg focus:border-accent focus:ring-2 focus:ring-accent/30 focus:outline-none"
         />
         min
       </label>
@@ -127,7 +127,7 @@ function StopRow({
         onClick={onRemove}
         disabled={!canRemove}
         aria-label={`${badge.title} entfernen`}
-        className="rounded p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600 disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:bg-transparent"
+        className="rounded p-1 text-fg-subtle hover:bg-bad-soft hover:text-bad disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:bg-transparent"
       >
         <svg
           width="16"

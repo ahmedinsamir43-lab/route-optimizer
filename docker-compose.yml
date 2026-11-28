@@ -1,0 +1,22 @@
+# Lokaler Betrieb beider Container:  docker compose up --build  ->  http://localhost:3000
+services:
+  backend:
+    build: ./backend
+    env_file: .env
+    environment:
+      PORT: "8080"
+    ports:
+      - "8000:8080"
+
+  frontend:
+    build: ./frontend
+    depends_on:
+      - backend
+    environment:
+      PORT: "8080"
+      BACKEND_URL: http://backend:8080
+      # Browserschlüssel; leer = GOOGLE_MAPS_API_KEY aus .env
+      MAPS_BROWSER_API_KEY: ${MAPS_BROWSER_API_KEY:-${GOOGLE_MAPS_API_KEY:-}}
+      MAPS_MAP_ID: ${MAPS_MAP_ID:-}
+    ports:
+      - "3000:8080"

@@ -1,15 +1,18 @@
 "use client";
 
-import { AdvancedMarker, Map, Polyline, useMap } from "@vis.gl/react-google-maps";
+import { AdvancedMarker, ColorScheme, Map, Polyline, useMap } from "@vis.gl/react-google-maps";
 import { useEffect } from "react";
 
+import { useTheme } from "@/lib/theme";
 import type { OptimizeResponse } from "@/lib/types";
-
-const PRIMARY_COLOR = "#2563eb"; // blau
-const ALTERNATIVE_COLOR = "#16a34a"; // grün
-
-const DEFAULT_CENTER = { lat: 51.1657, lng: 10.4515 }; // Mitte Deutschlands
-const MAP_ID = process.env.NEXT_PUBLIC_GOOGLE_MAP_ID || "DEMO_MAP_ID";
+import {
+  ALTERNATIVE_COLOR,
+  DEFAULT_CENTER,
+  MapLegend,
+  PRIMARY_COLOR,
+  markerColor,
+  visibleMarkers,
+} from "./MapLegend";
 
 /** Gestrichelte Linie: unsichtbarer Strich plus wiederholtes Liniensymbol. */
 const DASHED_ICONS: google.maps.IconSequence[] = [
@@ -41,28 +44,32 @@ function FitBounds({ result }: { result: OptimizeResponse | null }) {
   return null;
 }
 
+/** Google-Karte mit optimierter Hauptroute (blau), Alternative (grün gestrichelt) und Stopps. */
 export function RouteMap({
   result,
   roundTrip,
+  mapId,
 }: {
   result: OptimizeResponse | null;
   roundTrip: boolean;
+  mapId: string;
 }) {
+  const theme = useTheme();
   const alt = result?.alternative_route;
-  const stops = result?.stops ?? [];
-  // Bei Rundtouren fällt das Ziel mit dem Start zusammen: nur einen Marker zeichnen.
-  const markers = roundTrip ? stops.slice(0, -1) : stops;
+  const markers = visibleMarkers(result, roundTrip);
 
   return (
-    <div className="relative h-full min-h-[420px] w-full overflow-hidden rounded-xl border border-slate-200">
+    <div className="relative h-full min-h-[420px] w-full overflow-hidden rounded-xl border border-line">
       <Map
-        mapId={MAP_ID}
+        // colorScheme gilt nur beim Erzeugen der Karte: bei Themenwechsel neu aufbauen
+        key={theme}
+        colorScheme={theme === "dark" ? ColorScheme.DARK : ColorScheme.LIGHT}
+        mapId={mapId}
         defaultCenter={DEFAULT_CENTER}
         defaultZoom={6}
         gestureHandling="greedy"
-        disableDefaultUI={false}
         streetViewControl={false}
-        className="h-full w-full"
+        className="h-full min-h-[420px] w-full"
       >
         {alt && alt.differs_from_primary && (
           <Polyline
@@ -91,13 +98,8 @@ export function RouteMap({
               zIndex={10 + i}
             >
               <span
-                className={`flex h-7 w-7 items-center justify-center rounded-full border-2 border-white text-xs font-bold text-white shadow-md ${
-                  i === 0
-                    ? "bg-emerald-600"
-                    : !roundTrip && i === markers.length - 1
-                      ? "bg-rose-600"
-                      : "bg-blue-600"
-                }`}
+                className="flex h-7 w-7 items-center justify-center rounded-full border-2 border-white text-xs font-bold text-white shadow-md"
+                style={{ background: markerColor(i, markers.length, roundTrip) }}
               >
                 {s.position}
               </span>
@@ -106,23 +108,7 @@ export function RouteMap({
         )}
         <FitBounds result={result} />
       </Map>
-      {result && (
-        <div className="absolute bottom-3 left-3 rounded-lg bg-white/95 px-3 py-2 text-xs text-slate-700 shadow">
-          <p className="flex items-center gap-2">
-            <span className="inline-block h-1 w-6 rounded" style={{ background: PRIMARY_COLOR }} />
-            Optimierte Hauptroute
-          </p>
-          {alt && alt.differs_from_primary && (
-            <p className="mt-1 flex items-center gap-2">
-              <span
-                className="inline-block h-0 w-6 border-t-2 border-dashed"
-                style={{ borderColor: ALTERNATIVE_COLOR }}
-              />
-              {alt.label}
-            </p>
-          )}
-        </div>
-      )}
+      <MapLegend result={result} />
     </div>
   );
 }

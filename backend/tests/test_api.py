@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 
 import main
-from app.google_routes import MATRIX_URL, ROUTES_URL, RoutesClient
+from app.google_routes import MATRIX_URL, ROUTES_URL
 
 # Stopps liegen auf einer Geraden; Adresse "Name@km" kodiert die Position.
 ADDRESSES = ["Depot@0", "Kunde C@30", "Kunde A@10", "Kunde D@40", "Kunde B@20", "Ziel@50"]
@@ -18,6 +18,27 @@ ADDRESSES = ["Depot@0", "Kunde C@30", "Kunde A@10", "Kunde D@40", "Kunde B@20", 
 
 def _km(address: str) -> float:
     return float(address.split("@")[1])
+
+
+def _latlng(address: str) -> tuple[float, float]:
+    """Fiktive Lage: Stopps entlang einer West-Ost-Linie bei Stuttgart."""
+    return 48.78, 9.0 + _km(address) * 0.0137
+
+
+def encode_polyline(points: list[tuple[float, float]]) -> str:
+    """Google-Polyline-Kodierung (Gegenstück zu app.polyline.decode_polyline)."""
+    out: list[str] = []
+    prev_lat = prev_lng = 0
+    for lat, lng in points:
+        ilat, ilng = round(lat * 1e5), round(lng * 1e5)
+        for delta in (ilat - prev_lat, ilng - prev_lng):
+            value = ~(delta << 1) if delta < 0 else delta << 1
+            while value >= 0x20:
+                out.append(chr((0x20 | (value & 0x1F)) + 63))
+                value >>= 5
+            out.append(chr(value + 63))
+        prev_lat, prev_lng = ilat, ilng
+    return "".join(out)
 
 
 def _point(wp: dict) -> str:
@@ -66,16 +87,20 @@ def make_handler(
                 return httpx.Response(400, json={"error": {"message": "not supported"}})
             a, b = _point(body["origin"]), _point(body["destination"])
             meters = round(abs(_km(a) - _km(b)) * 1000)
+            (alat, alng), (blat, blng) = _latlng(a), _latlng(b)
             leg = {
-                "startLocation": {"latLng": {"latitude": 50.0, "longitude": _km(a) / 100}},
-                "endLocation": {"latLng": {"latitude": 50.0, "longitude": _km(b) / 100}},
+                "startLocation": {"latLng": {"latitude": alat, "longitude": alng}},
+                "endLocation": {"latLng": {"latitude": blat, "longitude": blng}},
             }
+            mid = ((alat + blat) / 2, (alng + blng) / 2)
+            primary_poly = encode_polyline([(alat, alng), mid, (blat, blng)])
+            alt_poly = encode_polyline([(alat, alng), (mid[0] + 0.03, mid[1]), (blat, blng)])
             routes = [
                 {
                     "routeLabels": ["DEFAULT_ROUTE"],
                     "distanceMeters": meters,
                     "duration": f"{meters * 60 // 1000}s",
-                    "polyline": {"encodedPolyline": "_p~iF~ps|U"},
+                    "polyline": {"encodedPolyline": primary_poly},
                     "legs": [leg],
                     "travelAdvisory": {"fuelConsumptionMicroliters": str(meters * 70)},
                 },
@@ -83,7 +108,7 @@ def make_handler(
                     "routeLabels": ["FUEL_EFFICIENT"],
                     "distanceMeters": meters + 500,
                     "duration": f"{meters * 70 // 1000}s",
-                    "polyline": {"encodedPolyline": "_ulLnnqC"},
+                    "polyline": {"encodedPolyline": alt_poly},
                     "legs": [leg],
                     "travelAdvisory": {"fuelConsumptionMicroliters": str(meters * 60)},
                 },
@@ -94,20 +119,6 @@ def make_handler(
         return httpx.Response(404)
 
     return handler, calls
-
-
-@pytest.fixture
-def client_factory() -> Iterator[Callable[..., tuple[TestClient, list[dict]]]]:
-    def factory(**kwargs: object) -> tuple[TestClient, list[dict]]:
-        handler, calls = make_handler(**kwargs)  # type: ignore[arg-type]
-        http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-        main.app.dependency_overrides[main.get_routes_client] = lambda: RoutesClient(
-            "test-key", http=http
-        )
-        return TestClient(main.app), calls
-
-    yield factory
-    main.app.dependency_overrides.clear()
 
 
 def _payload(mode: str = "DISTANCE", addresses: list[str] | None = None) -> dict:

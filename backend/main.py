@@ -1,6 +1,7 @@
 """FastAPI-Einstiegspunkt der Routenoptimierung.
 
 Start (aus dem Ordner ``backend``):  uvicorn main:app --reload --port 8000
+Container/Cloud Run: Port aus der Umgebungsvariablen PORT (siehe Dockerfile).
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.google_routes import GoogleApiError, RoutesClient
 from app.models import OptimizeRequest, OptimizeResponse
+from app.security import guard, guard_auth_check, password_required
 from app.service import OptimizationError, optimize
 
 # Gemeinsame .env im Projektordner (route-optimizer/.env), optional überschrieben durch
@@ -42,7 +44,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=os.getenv("CORS_ORIGINS", "http://localhost:3000").split(","),
     allow_methods=["GET", "POST"],
-    allow_headers=["Content-Type"],
+    allow_headers=["Content-Type", "X-App-Password"],
 )
 
 
@@ -56,10 +58,19 @@ def get_routes_client() -> RoutesClient:
 
 @app.get("/api/health")
 def health() -> dict[str, object]:
-    return {"status": "ok", "api_key_configured": bool(os.getenv("GOOGLE_MAPS_API_KEY"))}
+    return {
+        "status": "ok",
+        "api_key_configured": bool(os.getenv("GOOGLE_MAPS_API_KEY")),
+        "password_required": password_required(),
+    }
 
 
-@app.post("/api/optimize", response_model=OptimizeResponse)
+@app.post("/api/auth/check", dependencies=[Depends(guard_auth_check)])
+def auth_check() -> dict[str, bool]:
+    return {"ok": True}
+
+
+@app.post("/api/optimize", response_model=OptimizeResponse, dependencies=[Depends(guard)])
 async def optimize_route(
     request: OptimizeRequest, client: Annotated[RoutesClient, Depends(get_routes_client)]
 ) -> OptimizeResponse:

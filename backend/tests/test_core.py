@@ -226,3 +226,11 @@ def test_maps_urls_include_place_ids() -> None:
     assert q["waypoint_place_ids"] == ["pb"]
     assert q["destination_place_id"] == ["pc"]
     assert q["travelmode"] == ["driving"]
+
+
+def test_polyline_roundtrip_with_test_encoder() -> None:
+    from tests.test_api import encode_polyline
+
+    points = [(48.78, 9.0), (48.81, 9.2055), (48.7801, 9.411)]
+    decoded = decode_polyline(encode_polyline(points))
+    assert [(p.lat, p.lng) for p in decoded] == points

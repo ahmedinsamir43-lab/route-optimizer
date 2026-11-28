@@ -1,19 +1,125 @@
 @import "tailwindcss";
 
-:root {
-  --background: #f1f5f9;
-  --foreground: #0f172a;
+/* dark:-Variante folgt dem Attribut data-theme am <html>-Element */
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+
+/* Semantische Farb-Tokens. Standard ist das dunkle Design; [data-theme="light"] überschreibt. */
+:root,
+[data-theme="dark"] {
+  color-scheme: dark;
+  --canvas: #0b1220;
+  --surface: #121a2b;
+  --surface-2: #1a2438;
+  --surface-3: #24304a;
+  --line: #222d44;
+  --line-strong: #34425f;
+  --fg: #e6eaf2;
+  --fg-muted: #b6bfd0;
+  --fg-subtle: #8a96ad;
+  --accent: #3b82f6;
+  --accent-hover: #2563eb;
+  --accent-text: #93c5fd;
+  --accent-soft: rgb(59 130 246 / 0.16);
+  --on-accent: #ffffff;
+  --good: #34d399;
+  --good-soft: rgb(16 185 129 / 0.12);
+  --good-line: rgb(52 211 153 / 0.4);
+  --bad: #fb7185;
+  --bad-soft: rgb(244 63 94 / 0.12);
+  --warn: #fcd34d;
+  --warn-soft: rgb(245 158 11 / 0.12);
+  --inverse: #e6eaf2;
+  --inverse-hover: #ffffff;
+  --inverse-fg: #0b1220;
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+  --canvas: #f1f5f9;
+  --surface: #ffffff;
+  --surface-2: #f1f5f9;
+  --surface-3: #e2e8f0;
+  --line: #e2e8f0;
+  --line-strong: #cbd5e1;
+  --fg: #0f172a;
+  --fg-muted: #475569;
+  --fg-subtle: #64748b;
+  --accent: #2563eb;
+  --accent-hover: #1d4ed8;
+  --accent-text: #1d4ed8;
+  --accent-soft: #eff6ff;
+  --on-accent: #ffffff;
+  --good: #047857;
+  --good-soft: #ecfdf5;
+  --good-line: #6ee7b7;
+  --bad: #be123c;
+  --bad-soft: #fff1f2;
+  --warn: #92400e;
+  --warn-soft: #fffbeb;
+  --inverse: #0f172a;
+  --inverse-hover: #334155;
+  --inverse-fg: #ffffff;
 }
 
 @theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
+  --color-canvas: var(--canvas);
+  --color-surface: var(--surface);
+  --color-surface-2: var(--surface-2);
+  --color-surface-3: var(--surface-3);
+  --color-line: var(--line);
+  --color-line-strong: var(--line-strong);
+  --color-fg: var(--fg);
+  --color-fg-muted: var(--fg-muted);
+  --color-fg-subtle: var(--fg-subtle);
+  --color-accent: var(--accent);
+  --color-accent-hover: var(--accent-hover);
+  --color-accent-text: var(--accent-text);
+  --color-accent-soft: var(--accent-soft);
+  --color-on-accent: var(--on-accent);
+  --color-good: var(--good);
+  --color-good-soft: var(--good-soft);
+  --color-good-line: var(--good-line);
+  --color-bad: var(--bad);
+  --color-bad-soft: var(--bad-soft);
+  --color-warn: var(--warn);
+  --color-warn-soft: var(--warn-soft);
+  --color-inverse: var(--inverse);
+  --color-inverse-hover: var(--inverse-hover);
+  --color-inverse-fg: var(--inverse-fg);
   --font-sans: var(--font-geist-sans);
   --font-mono: var(--font-geist-mono);
 }
 
 body {
-  background: var(--background);
-  color: var(--foreground);
+  background: var(--canvas);
+  color: var(--fg);
   font-family: var(--font-geist-sans), system-ui, sans-serif;
+}
+
+/* OpenStreetMap-Ersatzkarte (Leaflet): im dunklen Design invertierte Kacheln */
+.osm-map.leaflet-container,
+.osm-map {
+  background: var(--surface-2);
+}
+[data-theme="dark"] .osm-map .leaflet-tile-pane {
+  filter: invert(1) hue-rotate(180deg) brightness(0.95) contrast(0.9);
+}
+.osm-map .leaflet-control-attribution {
+  background: color-mix(in srgb, var(--surface) 85%, transparent);
+  color: var(--fg-subtle);
+}
+.osm-map .leaflet-control-attribution a {
+  color: var(--accent-text);
+}
+.osm-map .leaflet-bar a,
+.osm-map .leaflet-bar a:hover {
+  background: var(--surface);
+  color: var(--fg);
+  border-color: var(--line);
+}
+.osm-map .leaflet-bar a:hover {
+  background: var(--surface-2);
+}
+.osm-map .leaflet-bar {
+  border-color: var(--line-strong);
 }

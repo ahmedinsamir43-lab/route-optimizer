@@ -22,8 +22,8 @@ export function ModeToggle({
   const current = OPTIONS.find((o) => o.value === value);
   return (
     <fieldset>
-      <legend className="mb-1.5 text-sm font-semibold text-slate-700">Optimierungsziel</legend>
-      <div role="radiogroup" className="grid grid-cols-3 gap-1 rounded-lg bg-slate-100 p-1">
+      <legend className="mb-1.5 text-sm font-semibold text-fg-muted">Optimierungsziel</legend>
+      <div role="radiogroup" className="grid grid-cols-3 gap-1 rounded-lg bg-surface-2 p-1">
         {OPTIONS.map((o) => (
           <button
             key={o.value}
@@ -33,15 +33,15 @@ export function ModeToggle({
             onClick={() => onChange(o.value)}
             className={`rounded-md px-2 py-1.5 text-xs leading-tight font-medium transition sm:text-sm ${
               value === o.value
-                ? "bg-white text-blue-700 shadow-sm ring-1 ring-slate-200"
-                : "text-slate-600 hover:text-slate-900"
+                ? "bg-surface text-accent-text shadow-sm ring-1 ring-line dark:bg-surface-3"
+                : "text-fg-muted hover:text-fg"
             }`}
           >
             {o.label}
           </button>
         ))}
       </div>
-      {current && <p className="mt-1 text-xs text-slate-500">Zielfunktion: {current.hint}</p>}
+      {current && <p className="mt-1 text-xs text-fg-subtle">Zielfunktion: {current.hint}</p>}
     </fieldset>
   );
 }
