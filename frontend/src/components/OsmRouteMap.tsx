@@ -50,7 +50,6 @@ export function OsmRouteMap({
   // Karte einmalig erzeugen
   useEffect(() => {
     let cancelled = false;
-    let observer: ResizeObserver | null = null;
     void import("leaflet").then((L) => {
       if (cancelled || !containerRef.current || mapRef.current) return;
       leafletRef.current = L;
@@ -62,15 +61,11 @@ export function OsmRouteMap({
       map.attributionControl.setPrefix(false);
       layerRef.current = L.layerGroup().addTo(map);
       mapRef.current = map;
-      // Bei Größenänderung des Containers (Fenster, Layout) Kartenausschnitt neu berechnen
-      observer = new ResizeObserver(() => map.invalidateSize());
-      observer.observe(containerRef.current);
       // Erstzeichnung, falls bereits ein Ergebnis vorliegt
       containerRef.current.dispatchEvent(new Event("osm-ready"));
     });
     return () => {
       cancelled = true;
-      observer?.disconnect();
       mapRef.current?.remove();
       mapRef.current = null;
       layerRef.current = null;
@@ -135,12 +130,12 @@ export function OsmRouteMap({
 
   return (
     <div
-      className="relative h-full min-h-[320px] w-full overflow-hidden rounded-xl border border-line lg:min-h-0"
+      className="relative h-full min-h-[420px] w-full overflow-hidden rounded-xl border border-line"
       data-map-theme={theme}
     >
       <div
         ref={containerRef}
-        className="osm-map absolute inset-0"
+        className="osm-map h-full min-h-[420px] w-full"
         role="region"
         aria-label="Karte mit optimierter Route"
       />

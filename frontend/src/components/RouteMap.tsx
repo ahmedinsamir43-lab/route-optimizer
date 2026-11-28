@@ -59,7 +59,7 @@ export function RouteMap({
   const markers = visibleMarkers(result, roundTrip);
 
   return (
-    <div className="relative h-full min-h-[320px] w-full overflow-hidden rounded-xl border border-line lg:min-h-0">
+    <div className="relative h-full min-h-[420px] w-full overflow-hidden rounded-xl border border-line">
       <Map
         // colorScheme gilt nur beim Erzeugen der Karte: bei Themenwechsel neu aufbauen
         key={theme}
@@ -69,7 +69,7 @@ export function RouteMap({
         defaultZoom={6}
         gestureHandling="greedy"
         streetViewControl={false}
-        className="absolute inset-0"
+        className="h-full min-h-[420px] w-full"
       >
         {alt && alt.differs_from_primary && (
           <Polyline

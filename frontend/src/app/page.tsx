@@ -29,10 +29,10 @@ function LoadingState() {
 
 export default function Home() {
   return (
-    <main className="flex min-h-full flex-1 flex-col xl:h-dvh xl:min-h-0 xl:flex-none xl:overflow-hidden">
-      <header className="shrink-0 border-b border-line bg-surface">
-        <div className="mx-auto flex w-full max-w-[1600px] items-center gap-3 px-4 py-2">
-          <h1 className="text-base font-semibold text-fg">Routenoptimierung</h1>
+    <main className="flex min-h-full flex-1 flex-col">
+      <header className="border-b border-line bg-surface">
+        <div className="mx-auto flex w-full max-w-[1600px] items-center gap-3 px-4 py-3">
+          <h1 className="text-lg font-semibold text-fg">Routenoptimierung</h1>
           <p className="hidden text-sm text-fg-subtle sm:block">
             Reihenfolgeoptimierung nach Zeit, Strecke oder Gesamtkosten
           </p>
