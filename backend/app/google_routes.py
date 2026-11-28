@@ -1,0 +1,268 @@
+"""Zugriff auf die Google Maps Routes API (computeRouteMatrix, computeRoutes)."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass, field
+from typing import Any
+
+import httpx
+
+from .costs import TravelMatrix
+from .models import LatLng, Stop
+from .polyline import decode_polyline
+
+MATRIX_URL = "https://routes.googleapis.com/distanceMatrix/v2:computeRouteMatrix"
+ROUTES_URL = "https://routes.googleapis.com/directions/v2:computeRoutes"
+
+MATRIX_FIELD_MASK = "originIndex,destinationIndex,duration,distanceMeters,status,condition"
+ROUTES_FIELD_MASK = ",".join(
+    [
+        "routes.routeLabels",
+        "routes.distanceMeters",
+        "routes.duration",
+        "routes.polyline.encodedPolyline",
+        "routes.legs.startLocation",
+        "routes.legs.endLocation",
+        "routes.travelAdvisory.fuelConsumptionMicroliters",
+    ]
+)
+
+
+class GoogleApiError(RuntimeError):
+    def __init__(self, message: str, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def waypoint(stop: Stop) -> dict[str, Any]:
+    if stop.place_id:
+        return {"placeId": stop.place_id}
+    return {"address": stop.address}
+
+
+def parse_duration(value: str | None) -> int:
+    """Wandelt eine Protobuf-Duration wie ``"754s"`` oder ``"12.5s"`` in Sekunden um."""
+    if not value:
+        return 0
+    return round(float(value.rstrip("s")))
+
+
+def _error_message(response: httpx.Response) -> str:
+    try:
+        payload = response.json()
+        if isinstance(payload, list) and payload:
+            payload = payload[0]
+        return str(payload.get("error", {}).get("message") or response.text)
+    except ValueError:
+        return response.text
+
+
+def parse_matrix(elements: list[dict[str, Any]], n: int) -> TravelMatrix:
+    """Baut die Matrix aus der Antwort von computeRouteMatrix.
+
+    Felder mit Standardwert (z. B. ``originIndex: 0`` oder ``distanceMeters: 0``) werden
+    im JSON der Routes API weggelassen und deshalb mit 0 vorbelegt.
+    """
+    distance = [[0] * n for _ in range(n)]
+    duration = [[0] * n for _ in range(n)]
+    reachable = [[i == j for j in range(n)] for i in range(n)]
+    for element in elements:
+        i = int(element.get("originIndex", 0))
+        j = int(element.get("destinationIndex", 0))
+        if not (0 <= i < n and 0 <= j < n):
+            continue
+        status_code = int((element.get("status") or {}).get("code", 0))
+        condition = element.get("condition", "ROUTE_EXISTS")
+        if i == j:
+            continue
+        if status_code != 0 or condition != "ROUTE_EXISTS":
+            reachable[i][j] = False
+            continue
+        distance[i][j] = int(element.get("distanceMeters", 0))
+        duration[i][j] = parse_duration(element.get("duration"))
+        reachable[i][j] = True
+    return TravelMatrix(distance_m=distance, duration_s=duration, reachable=reachable)
+
+
+@dataclass
+class LegRoute:
+    """Haupt- und Alternativroute für einen Abschnitt zwischen zwei Stopps."""
+
+    primary_polyline: str
+    primary_distance_m: int
+    primary_duration_s: int
+    primary_fuel_microliters: int | None
+    alternative_polyline: str
+    alternative_distance_m: int
+    alternative_duration_s: int
+    alternative_fuel_microliters: int | None
+    alternative_kind: str  # "FUEL_EFFICIENT", "ALTERNATE" oder "NONE"
+    start: LatLng | None
+    end: LatLng | None
+    path_primary: list[LatLng] = field(default_factory=list)
+    path_alternative: list[LatLng] = field(default_factory=list)
+
+
+def _latlng(location: dict[str, Any] | None) -> LatLng | None:
+    if not location:
+        return None
+    ll = location.get("latLng") or {}
+    if "latitude" not in ll and "longitude" not in ll:
+        return None
+    return LatLng(lat=float(ll.get("latitude", 0.0)), lng=float(ll.get("longitude", 0.0)))
+
+
+def _fuel(route: dict[str, Any]) -> int | None:
+    value = (route.get("travelAdvisory") or {}).get("fuelConsumptionMicroliters")
+    return int(value) if value is not None else None
+
+
+def select_leg_routes(routes: list[dict[str, Any]]) -> LegRoute:
+    """Wählt Hauptroute (DEFAULT_ROUTE) und spritsparende bzw. alternative Route."""
+    if not routes:
+        raise GoogleApiError("computeRoutes lieferte keine Route")
+
+    def labels(route: dict[str, Any]) -> list[str]:
+        return list(route.get("routeLabels") or [])
+
+    primary = next((r for r in routes if "DEFAULT_ROUTE" in labels(r)), routes[0])
+    primary_poly = (primary.get("polyline") or {}).get("encodedPolyline", "")
+
+    def differs(route: dict[str, Any]) -> bool:
+        return (route.get("polyline") or {}).get("encodedPolyline", "") != primary_poly
+
+    fuel_efficient = next((r for r in routes if "FUEL_EFFICIENT" in labels(r) and differs(r)), None)
+    alternate = next((r for r in routes if r is not primary and differs(r)), None)
+    if fuel_efficient is not None:
+        alt, kind = fuel_efficient, "FUEL_EFFICIENT"
+    elif alternate is not None:
+        alt, kind = alternate, "ALTERNATE"
+    else:
+        alt, kind = primary, "NONE"
+    alt_poly = (alt.get("polyline") or {}).get("encodedPolyline", "")
+
+    legs = primary.get("legs") or [{}]
+    return LegRoute(
+        primary_polyline=primary_poly,
+        primary_distance_m=int(primary.get("distanceMeters", 0)),
+        primary_duration_s=parse_duration(primary.get("duration")),
+        primary_fuel_microliters=_fuel(primary),
+        alternative_polyline=alt_poly,
+        alternative_distance_m=int(alt.get("distanceMeters", 0)),
+        alternative_duration_s=parse_duration(alt.get("duration")),
+        alternative_fuel_microliters=_fuel(alt),
+        alternative_kind=kind,
+        start=_latlng(legs[0].get("startLocation")),
+        end=_latlng(legs[-1].get("endLocation")),
+        path_primary=decode_polyline(primary_poly),
+        path_alternative=decode_polyline(alt_poly),
+    )
+
+
+class RoutesClient:
+    """Dünner asynchroner Client für die Routes API."""
+
+    def __init__(
+        self,
+        api_key: str,
+        http: httpx.AsyncClient | None = None,
+        language: str = "de",
+        region: str = "de",
+    ) -> None:
+        if not api_key:
+            raise GoogleApiError("GOOGLE_MAPS_API_KEY ist nicht gesetzt (siehe .env.example)")
+        self._key = api_key
+        self._http = http or httpx.AsyncClient(timeout=httpx.Timeout(30.0))
+        self._language = language
+        self._region = region
+
+    async def aclose(self) -> None:
+        await self._http.aclose()
+
+    def _headers(self, field_mask: str) -> dict[str, str]:
+        return {
+            "Content-Type": "application/json",
+            "X-Goog-Api-Key": self._key,
+            "X-Goog-FieldMask": field_mask,
+        }
+
+    async def compute_matrix(self, stops: list[Stop]) -> TravelMatrix:
+        points = [{"waypoint": waypoint(s)} for s in stops]
+        body = {
+            "origins": points,
+            "destinations": points,
+            "travelMode": "DRIVE",
+            # Verkehrsabhängige Fahrzeiten zur aktuellen Abfahrtszeit (Live-Verkehr).
+            "routingPreference": "TRAFFIC_AWARE",
+            "languageCode": self._language,
+            "regionCode": self._region,
+            "units": "METRIC",
+        }
+        response = await self._http.post(
+            MATRIX_URL, json=body, headers=self._headers(MATRIX_FIELD_MASK)
+        )
+        if response.status_code != 200:
+            raise GoogleApiError(
+                f"computeRouteMatrix fehlgeschlagen: {_error_message(response)}",
+                response.status_code,
+            )
+        payload = response.json()
+        if isinstance(payload, dict):  # defensiv: einzelnes Objekt statt Array
+            payload = [payload]
+        return parse_matrix(payload, len(stops))
+
+    def _route_body(self, origin: Stop, destination: Stop, emission_type: str) -> dict[str, Any]:
+        return {
+            "origin": waypoint(origin),
+            "destination": waypoint(destination),
+            "travelMode": "DRIVE",
+            "routingPreference": "TRAFFIC_AWARE_OPTIMAL",
+            "computeAlternativeRoutes": True,
+            "requestedReferenceRoutes": ["FUEL_EFFICIENT"],
+            "extraComputations": ["FUEL_CONSUMPTION"],
+            "routeModifiers": {"vehicleInfo": {"emissionType": emission_type}},
+            "languageCode": self._language,
+            "regionCode": self._region,
+            "units": "METRIC",
+        }
+
+    async def compute_leg(
+        self, origin: Stop, destination: Stop, emission_type: str = "GASOLINE"
+    ) -> tuple[LegRoute, bool]:
+        """Ruft computeRoutes für einen Abschnitt ab.
+
+        Rückgabe: (Abschnittsrouten, Rückfall verwendet). Lehnt die API die Kombination
+        aus Alternativrouten und spritsparender Referenzroute ab (HTTP 400), wird ohne
+        Referenzroute erneut angefragt.
+        """
+        body = self._route_body(origin, destination, emission_type)
+        headers = self._headers(ROUTES_FIELD_MASK)
+        response = await self._http.post(ROUTES_URL, json=body, headers=headers)
+        fallback = False
+        if response.status_code == 400:
+            fallback = True
+            for key in ("requestedReferenceRoutes", "extraComputations", "routeModifiers"):
+                body.pop(key, None)
+            body["routingPreference"] = "TRAFFIC_AWARE"
+            response = await self._http.post(ROUTES_URL, json=body, headers=headers)
+        if response.status_code != 200:
+            raise GoogleApiError(
+                f"computeRoutes fehlgeschlagen: {_error_message(response)}",
+                response.status_code,
+            )
+        return select_leg_routes(response.json().get("routes") or []), fallback
+
+    async def compute_legs(
+        self, ordered_stops: list[Stop], emission_type: str = "GASOLINE"
+    ) -> list[tuple[LegRoute, bool] | BaseException]:
+        """Fragt alle Abschnitte parallel ab; Fehler werden je Abschnitt zurückgegeben.
+
+        Abschnittsweise Abfrage statt einer Anfrage mit Zwischenzielen, weil die Routes
+        API Alternativrouten nur für Anfragen ohne Zwischenziele zuverlässig liefert.
+        """
+        tasks = [
+            self.compute_leg(a, b, emission_type)
+            for a, b in zip(ordered_stops, ordered_stops[1:], strict=False)
+        ]
+        return await asyncio.gather(*tasks, return_exceptions=True)

@@ -1,0 +1,204 @@
+"""Endpunkttests für /api/optimize mit simulierter Routes API (httpx.MockTransport)."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable, Iterator
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+import main
+from app.google_routes import MATRIX_URL, ROUTES_URL, RoutesClient
+
+# Stopps liegen auf einer Geraden; Adresse "Name@km" kodiert die Position.
+ADDRESSES = ["Depot@0", "Kunde C@30", "Kunde A@10", "Kunde D@40", "Kunde B@20", "Ziel@50"]
+
+
+def _km(address: str) -> float:
+    return float(address.split("@")[1])
+
+
+def _point(wp: dict) -> str:
+    return wp.get("address") or wp["placeId"]
+
+
+def make_handler(
+    unknown: set[str] | None = None,
+    reject_reference_routes: bool = False,
+    matrix_status: int = 200,
+) -> tuple[Callable[[httpx.Request], httpx.Response], list[dict]]:
+    unknown = unknown or set()
+    calls: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        calls.append({"url": str(request.url), "body": body, "headers": dict(request.headers)})
+        assert request.headers["X-Goog-Api-Key"] == "test-key"
+        assert request.headers["X-Goog-FieldMask"]
+        if str(request.url) == MATRIX_URL:
+            if matrix_status != 200:
+                return httpx.Response(
+                    matrix_status, json={"error": {"message": "API key not valid"}}
+                )
+            origins = [_point(o["waypoint"]) for o in body["origins"]]
+            elements = []
+            for i, a in enumerate(origins):
+                for j, b in enumerate(origins):
+                    el: dict = {"condition": "ROUTE_EXISTS", "status": {}}
+                    if i:
+                        el["originIndex"] = i
+                    if j:
+                        el["destinationIndex"] = j
+                    if a in unknown or b in unknown:
+                        if i != j:
+                            el = {**el, "condition": "ROUTE_NOT_FOUND"}
+                    else:
+                        meters = round(abs(_km(a) - _km(b)) * 1000)
+                        if meters:
+                            el["distanceMeters"] = meters
+                        el["duration"] = f"{meters * 60 // 1000}s"  # 60 km/h
+                    elements.append(el)
+            return httpx.Response(200, json=elements)
+        if str(request.url) == ROUTES_URL:
+            if reject_reference_routes and "requestedReferenceRoutes" in body:
+                return httpx.Response(400, json={"error": {"message": "not supported"}})
+            a, b = _point(body["origin"]), _point(body["destination"])
+            meters = round(abs(_km(a) - _km(b)) * 1000)
+            leg = {
+                "startLocation": {"latLng": {"latitude": 50.0, "longitude": _km(a) / 100}},
+                "endLocation": {"latLng": {"latitude": 50.0, "longitude": _km(b) / 100}},
+            }
+            routes = [
+                {
+                    "routeLabels": ["DEFAULT_ROUTE"],
+                    "distanceMeters": meters,
+                    "duration": f"{meters * 60 // 1000}s",
+                    "polyline": {"encodedPolyline": "_p~iF~ps|U"},
+                    "legs": [leg],
+                    "travelAdvisory": {"fuelConsumptionMicroliters": str(meters * 70)},
+                },
+                {
+                    "routeLabels": ["FUEL_EFFICIENT"],
+                    "distanceMeters": meters + 500,
+                    "duration": f"{meters * 70 // 1000}s",
+                    "polyline": {"encodedPolyline": "_ulLnnqC"},
+                    "legs": [leg],
+                    "travelAdvisory": {"fuelConsumptionMicroliters": str(meters * 60)},
+                },
+            ]
+            if reject_reference_routes:
+                routes[1]["routeLabels"] = ["DEFAULT_ROUTE_ALTERNATE"]
+            return httpx.Response(200, json={"routes": routes})
+        return httpx.Response(404)
+
+    return handler, calls
+
+
+@pytest.fixture
+def client_factory() -> Iterator[Callable[..., tuple[TestClient, list[dict]]]]:
+    def factory(**kwargs: object) -> tuple[TestClient, list[dict]]:
+        handler, calls = make_handler(**kwargs)  # type: ignore[arg-type]
+        http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        main.app.dependency_overrides[main.get_routes_client] = lambda: RoutesClient(
+            "test-key", http=http
+        )
+        return TestClient(main.app), calls
+
+    yield factory
+    main.app.dependency_overrides.clear()
+
+
+def _payload(mode: str = "DISTANCE", addresses: list[str] | None = None) -> dict:
+    addresses = addresses or ADDRESSES
+    return {
+        "stops": [
+            {"address": a, "service_time_minutes": 0 if k in (0, len(addresses) - 1) else 15}
+            for k, a in enumerate(addresses)
+        ],
+        "fuel_consumption_l_per_100km": 7.5,
+        "fuel_price_eur_per_l": 1.75,
+        "hourly_wage_eur": 25.0,
+        "mode": mode,
+    }
+
+
+@pytest.mark.parametrize("mode", ["TIME", "DISTANCE", "TOTAL_COST"])
+def test_optimize_sorts_stops_along_the_line(client_factory, mode: str) -> None:
+    client, calls = client_factory()
+    response = client.post("/api/optimize", json=_payload(mode))
+    assert response.status_code == 200, response.text
+    data = response.json()
+
+    # Optimal: 0, 10, 20, 30, 40, 50 km -> Eingabeindizes 0, 2, 4, 1, 3, 5
+    assert data["optimized"]["order"] == [0, 2, 4, 1, 3, 5]
+    assert data["optimized"]["distance_km"] == pytest.approx(50.0)
+    # Original: 0-30-10-40-20-50 = 30+20+30+20+30 = 130 km
+    assert data["original"]["distance_km"] == pytest.approx(130.0)
+
+    s = data["savings"]
+    assert s["distance_km"] == pytest.approx(80.0)
+    assert s["driving_minutes"] == pytest.approx(80.0)
+    assert s["fuel_liters"] == pytest.approx(80 * 0.075)
+    assert s["fuel_cost_eur"] == pytest.approx(80 * 0.075 * 1.75, abs=1e-3)
+    assert s["labor_cost_eur"] == pytest.approx(80 / 60 * 25, abs=1e-3)
+    assert s["total_cost_eur"] == pytest.approx(s["fuel_cost_eur"] + s["labor_cost_eur"], abs=1e-3)
+    # Aufenthaltszeiten sind reihenfolgeunabhängig
+    assert data["original"]["service_minutes"] == data["optimized"]["service_minutes"] == 60
+    assert s["total_minutes"] == pytest.approx(s["driving_minutes"])
+
+    assert [st["address"] for st in data["stops"]][0] == "Depot@0"
+    assert all(st["location"] is not None for st in data["stops"])
+    assert data["primary_route"]["distance_km"] == pytest.approx(50.0)
+    assert data["alternative_route"]["label"] == "Spritsparende Route"
+    assert data["alternative_route"]["differs_from_primary"] is True
+    assert data["alternative_route"]["fuel_liters_estimate"] == pytest.approx(50_000 * 60 / 1e6)
+    assert data["google_maps_urls"][0].startswith("https://www.google.com/maps/dir/?api=1")
+
+    route_calls = [c for c in calls if c["url"] == ROUTES_URL]
+    assert len(route_calls) == 5  # ein Aufruf je Abschnitt
+    body = route_calls[0]["body"]
+    assert body["computeAlternativeRoutes"] is True
+    assert body["requestedReferenceRoutes"] == ["FUEL_EFFICIENT"]
+    assert body["routeModifiers"]["vehicleInfo"]["emissionType"] == "GASOLINE"
+
+
+def test_fallback_when_reference_routes_are_rejected(client_factory) -> None:
+    client, _ = client_factory(reject_reference_routes=True)
+    response = client.post("/api/optimize", json=_payload())
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["alternative_route"]["label"] == "Alternativroute"
+    assert any("Referenzroute" in w for w in data["warnings"])
+
+
+def test_unknown_address_returns_422(client_factory) -> None:
+    client, _ = client_factory(unknown={"Nirgendwo@99"})
+    response = client.post(
+        "/api/optimize", json=_payload(addresses=["Depot@0", "Nirgendwo@99", "Ziel@50"])
+    )
+    assert response.status_code == 422
+    assert "Nirgendwo@99" in response.json()["detail"]
+
+
+def test_google_error_returns_502(client_factory) -> None:
+    client, _ = client_factory(matrix_status=403)
+    response = client.post("/api/optimize", json=_payload())
+    assert response.status_code == 502
+    assert "API key not valid" in response.json()["detail"]
+
+
+def test_validation_rejects_single_stop(client_factory) -> None:
+    client, _ = client_factory()
+    payload = _payload()
+    payload["stops"] = payload["stops"][:1]
+    assert client.post("/api/optimize", json=payload).status_code == 422
+
+
+def test_missing_api_key_returns_500(monkeypatch) -> None:
+    monkeypatch.delenv("GOOGLE_MAPS_API_KEY", raising=False)
+    with TestClient(main.app) as client:
+        response = client.post("/api/optimize", json=_payload())
+    assert response.status_code == 500
+    assert "GOOGLE_MAPS_API_KEY" in response.json()["detail"]
