@@ -139,6 +139,22 @@ Bricht der Quell-Build mit einer Berechtigungsmeldung ab, benötigt das Standard
 | Frontend | `MAPS_BROWSER_API_KEY` | Browserschlüssel für die Google-Karte (nur `full`) |
 | Frontend | `MAPS_MAP_ID` | Map-ID; leer = `DEMO_MAP_ID` (nur `full`) |
 
+### 3.1 Eigene Domain (z. B. `routen.vorname-nachname.de`)
+
+Cloud Run verbindet eigene Domains direkt („Domain Mapping“, Vorschau-Funktion) nur in bestimmten Regionen, nicht in `europe-west3`; das Skript zieht die Webapp deshalb nach `europe-west1` (Belgien) um ([Mapping custom domains](https://docs.cloud.google.com/run/docs/mapping-custom-domains)). Die Kosten bleiben bei 0 €, abgesehen von der Domain selbst.
+
+1. Domain bei einem Anbieter kaufen (z. B. one.com); ein Hosting-Paket ist nicht nötig.
+2. Hauptdomain bei Google bestätigen: `gcloud domains verify vorname-nachname.de` und den angezeigten TXT-Eintrag beim Anbieter anlegen (one.com: Kontrollpanel → Erweiterte Einstellungen → DNS-Einstellungen).
+3. Skript ausführen:
+
+```bash
+DOMAIN=routen.vorname-nachname.de PROJECT_ID=<projekt-id> ./deploy/custom-domain.sh
+```
+
+4. Den ausgegebenen DNS-Eintrag (in der Regel `CNAME routen → ghs.googlehosted.com.`) beim Anbieter anlegen. Google stellt das HTTPS-Zertifikat danach automatisch aus (Minuten bis einige Stunden).
+
+Das Skript fragt vor dem Löschen der alten Dienste in `europe-west3` nach.
+
 ## 4. Kosten und Sicherheit
 
 ### 4.1 Kostenlos-Modus (Standard)

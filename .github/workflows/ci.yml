@@ -41,7 +41,7 @@ jobs:
         run: pytest -q
       - name: Skripte prüfen
         working-directory: deploy
-        run: bash -n cloudrun.sh && bash -n kill-switch.sh
+        run: bash -n cloudrun.sh && bash -n kill-switch.sh && bash -n custom-domain.sh
 
   frontend:
     runs-on: ubuntu-latest
