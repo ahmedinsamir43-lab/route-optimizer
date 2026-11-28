@@ -25,6 +25,21 @@ SA_NAME="billing-kill-switch"
 SA="${SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
 BUDGET_NAME="Route Optimizer Notabschaltung"
 
+# Wiederholt einen Befehl bei vorübergehenden Fehlern (z. B. gleichzeitige IAM-Änderungen).
+retry() {
+  local attempt=1 delay=5
+  until "$@"; do
+    if [ "$attempt" -ge 5 ]; then
+      echo "Befehl nach $attempt Versuchen fehlgeschlagen: $*" >&2
+      return 1
+    fi
+    echo "    vorübergehender Fehler, neuer Versuch in ${delay}s ..." >&2
+    sleep "$delay"
+    attempt=$((attempt + 1))
+    delay=$((delay * 2))
+  done
+}
+
 cd "$(dirname "$0")"
 gcloud config set project "$PROJECT_ID" >/dev/null
 
@@ -43,7 +58,8 @@ echo "==> Dienstkonto und Berechtigung (Project Billing Manager)"
 if ! gcloud iam service-accounts describe "$SA" >/dev/null 2>&1; then
   gcloud iam service-accounts create "$SA_NAME" --display-name="Billing Kill Switch"
 fi
-gcloud projects add-iam-policy-binding "$PROJECT_ID" \
+# Neu angelegte Dienstkonten sind teils erst nach einigen Sekunden nutzbar: daher retry
+retry gcloud projects add-iam-policy-binding "$PROJECT_ID" \
   --member="serviceAccount:${SA}" --role=roles/billing.projectManager --condition=None >/dev/null
 
 echo "==> Pub/Sub-Thema"
@@ -59,7 +75,7 @@ gcloud functions deploy "$FUNCTION" \
   --service-account="$SA" --trigger-service-account="$SA" \
   --max-instances=1 --memory=256Mi \
   --set-env-vars="TARGET_PROJECT_ID=${PROJECT_ID},MAX_COST=${MAX_COST}"
-gcloud run services add-iam-policy-binding "$FUNCTION" --region="$REGION" \
+retry gcloud run services add-iam-policy-binding "$FUNCTION" --region="$REGION" \
   --member="serviceAccount:${SA}" --role=roles/run.invoker >/dev/null
 
 echo "==> Budget mit Meldung an die Funktion"

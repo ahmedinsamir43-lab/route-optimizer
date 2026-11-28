@@ -54,6 +54,22 @@ fi
 PROJECT_NUMBER="$(gcloud projects describe "$PROJECT_ID" --format='value(projectNumber)')"
 RUNTIME_SA="${PROJECT_NUMBER}-compute@developer.gserviceaccount.com"
 
+# Wiederholt einen Befehl bei vorübergehenden Fehlern, z. B. gleichzeitigen
+# IAM-Änderungen ("concurrent policy changes"), mit steigender Wartezeit.
+retry() {
+  local attempt=1 delay=5
+  until "$@"; do
+    if [ "$attempt" -ge 5 ]; then
+      echo "Befehl nach $attempt Versuchen fehlgeschlagen: $*" >&2
+      return 1
+    fi
+    echo "    vorübergehender Fehler, neuer Versuch in ${delay}s ..." >&2
+    sleep "$delay"
+    attempt=$((attempt + 1))
+    delay=$((delay * 2))
+  done
+}
+
 SERVER_KEY_ID="route-optimizer-server"
 
 SERVER_KEY_NAME="projects/${PROJECT_ID}/locations/global/keys/${SERVER_KEY_ID}"
@@ -103,7 +119,7 @@ ensure_secret() {
     fi
     printf '%s' "$value" | gcloud secrets create "$name" --replication-policy=automatic --data-file=-
   fi
-  gcloud secrets add-iam-policy-binding "$name" \
+  retry gcloud secrets add-iam-policy-binding "$name" \
     --member="serviceAccount:${RUNTIME_SA}" --role=roles/secretmanager.secretAccessor >/dev/null
 }
 
@@ -148,7 +164,7 @@ if ! gcloud firestore databases describe --database="(default)" >/dev/null 2>&1;
   gcloud firestore databases create --database="(default)" --location="$REGION" \
     --type=firestore-native >/dev/null
 fi
-gcloud projects add-iam-policy-binding "$PROJECT_ID" \
+retry gcloud projects add-iam-policy-binding "$PROJECT_ID" \
   --member="serviceAccount:${RUNTIME_SA}" --role=roles/datastore.user \
   --condition=None >/dev/null
 
