@@ -231,6 +231,7 @@ Fertig.
   Backend: ${BACKEND_URL}/api/health
 
 Kostenmodus: ${COST_MODE}, Live-Verkehr: ${LIVE_TRAFFIC}
-Empfohlen (einmalig): automatische Notabschaltung bei Kosten einrichten:
+Die Monatszähler begrenzen die Google-Anfragen auf die Freikontingente.
+Optional: Notabschaltung (schaltet das Projekt bei Kosten ab, siehe README 4.2):
   PROJECT_ID=${PROJECT_ID} ./deploy/kill-switch.sh
 MSG

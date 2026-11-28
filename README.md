@@ -162,9 +162,9 @@ Da die Freikontingente je SKU gelten, nutzt der Kostenlos-Modus zwei getrennte T
 
 **Funktionsunterschiede zum erweiterten Modus (`COST_MODE=full`):** Live-Verkehr nur im Rahmen des freien Kontingents, keine spritsparende oder alternative Route, OpenStreetMap statt Google-Karte, höchstens 12 statt 25 Stopps.
 
-### 4.2 Notabschaltung (empfohlen, einmalig)
+### 4.2 Notabschaltung (optional)
 
-Google Cloud kennt keine Ausgabenobergrenze; Budgets warnen nur. Die von Google beschriebene Lösung ([Disable billing usage with notifications](https://docs.cloud.google.com/billing/docs/how-to/disable-billing-with-notifications)) richtet `deploy/kill-switch.sh` ein:
+Die Monatszähler (Abschnitt 4.1) schränken die Funktion ein, bevor die Freikontingente der Maps-APIs verbraucht sind; die Seite bleibt dabei erreichbar. Wer zusätzlich eine harte Grenze für **alle** Dienste des Projekts wünscht und dafür einen vollständigen Ausfall der Webapp in Kauf nimmt, richtet die Notabschaltung ein. Google Cloud kennt keine Ausgabenobergrenze; Budgets warnen nur. Die von Google beschriebene Lösung ([Disable billing usage with notifications](https://docs.cloud.google.com/billing/docs/how-to/disable-billing-with-notifications)) richtet `deploy/kill-switch.sh` ein:
 
 ```bash
 PROJECT_ID=<projekt-id> ./deploy/kill-switch.sh
@@ -176,7 +176,13 @@ Ein Budget meldet den Kostenstand mehrmals täglich an eine Funktion; erreicht e
 gcloud billing projects link <projekt-id> --billing-account=<konto-id>
 ```
 
-**Grenzen der Absicherung:** Budgetdaten treffen mit Verzögerung von mehreren Stunden ein; Kosten in diesem Zeitraum kann die Abschaltung nicht verhindern. Die Monatszähler der App verhindern solche Kosten für die Maps-APIs bereits vorher; die Notabschaltung ist die zweite Sicherung, etwa gegen Fehlkonfigurationen.
+**Grenzen der Absicherung:** Budgetdaten treffen mit Verzögerung von mehreren Stunden ein; Kosten in diesem Zeitraum kann die Abschaltung nicht verhindern. Bei abgeschalteter Abrechnung stellt Google alle Dienste des Projekts ein; laut Google können Ressourcen bei längerer Abschaltung gelöscht werden.
+
+**Mildere Alternative – nur E-Mail-Warnung:** Ein Budget ohne Abschaltung benachrichtigt die Rechnungsadministratoren per E-Mail, die Webapp bleibt in Betrieb:
+
+```bash
+gcloud billing budgets create --billing-account=<konto-id> --display-name="Route Optimizer Warnung" --budget-amount=1EUR --filter-projects=projects/<projekt-id> --threshold-rule=percent=0.01 --threshold-rule=percent=1.0
+```
 
 ### 4.3 Zugangsschutz
 
