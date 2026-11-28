@@ -10,7 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import main
-from app.google_routes import MATRIX_URL, ROUTES_URL
+from app.google_routes import AUTOCOMPLETE_URL, MATRIX_URL, ROUTES_URL
 
 # Stopps liegen auf einer Geraden; Adresse "Name@km" kodiert die Position.
 ADDRESSES = ["Depot@0", "Kunde C@30", "Kunde A@10", "Kunde D@40", "Kunde B@20", "Ziel@50"]
@@ -82,6 +82,53 @@ def make_handler(
                         el["duration"] = f"{meters * 60 // 1000}s"  # 60 km/h
                     elements.append(el)
             return httpx.Response(200, json=elements)
+        if str(request.url) == AUTOCOMPLETE_URL:
+            text = body["input"]
+            return httpx.Response(
+                200,
+                json={
+                    "suggestions": [
+                        {
+                            "placePrediction": {
+                                "placeId": f"pid-{i}",
+                                "text": {"text": f"{text} {i}, Stuttgart"},
+                                "structuredFormat": {
+                                    "mainText": {"text": f"{text} {i}"},
+                                    "secondaryText": {"text": "Stuttgart"},
+                                },
+                            }
+                        }
+                        for i in range(2)
+                    ]
+                },
+            )
+        if str(request.url) == ROUTES_URL and "intermediates" in body:
+            points = [body["origin"], *body["intermediates"], body["destination"]]
+            names = [_point(p) for p in points]
+            coords = [_latlng(n) for n in names]
+            legs = [
+                {
+                    "startLocation": {"latLng": {"latitude": a[0], "longitude": a[1]}},
+                    "endLocation": {"latLng": {"latitude": b[0], "longitude": b[1]}},
+                }
+                for a, b in zip(coords, coords[1:], strict=False)
+            ]
+            meters = sum(
+                round(abs(_km(a) - _km(b)) * 1000) for a, b in zip(names, names[1:], strict=False)
+            )
+            return httpx.Response(
+                200,
+                json={
+                    "routes": [
+                        {
+                            "distanceMeters": meters,
+                            "duration": f"{meters * 60 // 1000}s",
+                            "polyline": {"encodedPolyline": encode_polyline(coords)},
+                            "legs": legs,
+                        }
+                    ]
+                },
+            )
         if str(request.url) == ROUTES_URL:
             if reject_reference_routes and "requestedReferenceRoutes" in body:
                 return httpx.Response(400, json={"error": {"message": "not supported"}})

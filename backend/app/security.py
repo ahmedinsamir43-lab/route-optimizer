@@ -100,6 +100,7 @@ class RateLimiter:
 
 limiter = RateLimiter()
 auth_limiter = RateLimiter()
+autocomplete_limiter = RateLimiter()
 
 
 def guard(request: Request) -> None:
@@ -108,7 +109,7 @@ def guard(request: Request) -> None:
     limiter.check(
         client_ip(request),
         per_minute=_int_env("RATE_LIMIT_PER_MINUTE", 10),
-        per_day=_int_env("DAILY_REQUEST_LIMIT", 500),
+        per_day=_int_env("DAILY_REQUEST_LIMIT", 300),
     )
 
 
@@ -116,3 +117,9 @@ def guard_auth_check(request: Request) -> None:
     """Passwortprüfung ohne Verbrauch des Tageskontingents, gegen Durchprobieren begrenzt."""
     auth_limiter.check(client_ip(request), per_minute=10, per_day=0)
     check_password(request)
+
+
+def guard_autocomplete(request: Request) -> None:
+    """Adressvorschläge: Passwort und großzügigere Rate (Tippen erzeugt mehrere Anfragen)."""
+    check_password(request)
+    autocomplete_limiter.check(client_ip(request), per_minute=60, per_day=0)

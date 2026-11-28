@@ -1,0 +1,136 @@
+"""Kostenlos-Modus: nur Essentials-SKUs, Monatsgrenzen, Adressvorschläge über das Backend."""
+
+from __future__ import annotations
+
+import pytest
+
+from app.config import load_settings
+from app.google_routes import AUTOCOMPLETE_URL, MATRIX_URL, ROUTES_URL
+from app.usage import MemoryUsageStore, UsageGuard, current_month
+from tests.test_api import ADDRESSES, _payload
+
+
+@pytest.fixture(autouse=True)
+def _free_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("COST_MODE", "free")
+
+
+def test_free_mode_uses_only_essentials_requests(client_factory) -> None:
+    client, calls = client_factory()
+    response = client.post("/api/optimize", json=_payload())
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["optimized"]["order"] == [0, 2, 4, 1, 3, 5]
+    assert data["savings"]["distance_km"] == pytest.approx(80.0)
+
+    matrix_calls = [c for c in calls if c["url"] == MATRIX_URL]
+    route_calls = [c for c in calls if c["url"] == ROUTES_URL]
+    assert len(matrix_calls) == 1 and len(route_calls) == 1
+    assert matrix_calls[0]["body"]["routingPreference"] == "TRAFFIC_UNAWARE"
+    body = route_calls[0]["body"]
+    assert body["routingPreference"] == "TRAFFIC_UNAWARE"
+    assert len(body["intermediates"]) == 4
+    for key in (
+        "computeAlternativeRoutes",
+        "requestedReferenceRoutes",
+        "extraComputations",
+        "routeModifiers",
+    ):
+        assert key not in body
+    # Kostenpflichtige Zusatzfelder werden nicht angefordert
+    mask = route_calls[0]["headers"]["x-goog-fieldmask"]
+    assert "fuelConsumption" not in mask and "routeLabels" not in mask
+
+    assert data["alternative_route"] is None
+    assert data["primary_route"]["distance_km"] == pytest.approx(50.0)
+    assert [s["location"] is not None for s in data["stops"]] == [True] * 6
+    # Standorte folgen der optimierten Reihenfolge
+    lngs = [s["location"]["lng"] for s in data["stops"]]
+    assert lngs == sorted(lngs)
+
+
+def test_free_mode_limits_stops(client_factory) -> None:
+    client, calls = client_factory()
+    addresses = [f"Ort {i}@{i}" for i in range(13)]
+    response = client.post("/api/optimize", json=_payload(addresses=addresses))
+    assert response.status_code == 422
+    assert "12 Stopps" in response.json()["detail"]
+    assert calls == []
+
+
+def test_monthly_matrix_budget_blocks_before_google_call(client_factory, monkeypatch) -> None:
+    # 6 Stopps = 36 Elemente; Grenze 40 -> erste Optimierung erlaubt, zweite gesperrt
+    monkeypatch.setenv("FREE_MATRIX_ELEMENTS_PER_MONTH", "40")
+    client, calls = client_factory()
+    assert client.post("/api/optimize", json=_payload()).status_code == 200
+    calls.clear()
+    blocked = client.post("/api/optimize", json=_payload())
+    assert blocked.status_code == 429
+    assert "Freikontingent" in blocked.json()["detail"]
+    assert calls == []  # keine Anfrage an Google
+
+    health = client.get("/api/health").json()
+    assert health["cost_mode"] == "free"
+    assert health["max_stops"] == 12
+    assert health["usage"]["matrix_elements"] == {"used": 36, "limit": 40}
+    assert health["usage"]["routes"]["used"] == 1
+
+
+def test_autocomplete_via_backend_is_counted(client_factory, monkeypatch) -> None:
+    monkeypatch.setenv("FREE_AUTOCOMPLETE_PER_MONTH", "2")
+    client, calls = client_factory()
+    first = client.post("/api/places/autocomplete", json={"input": "Haupt", "session_token": "abc"})
+    assert first.status_code == 200
+    suggestions = first.json()["suggestions"]
+    assert suggestions[0] == {
+        "place_id": "pid-0",
+        "text": "Haupt 0, Stuttgart",
+        "main": "Haupt 0",
+        "secondary": "Stuttgart",
+    }
+    assert calls[0]["url"] == AUTOCOMPLETE_URL
+    assert calls[0]["body"]["sessionToken"] == "abc"
+    assert client.post("/api/places/autocomplete", json={"input": "Haupt"}).status_code == 200
+    assert client.post("/api/places/autocomplete", json={"input": "Haupt"}).status_code == 429
+    assert len(calls) == 2
+
+
+def test_autocomplete_requires_password(client_factory, monkeypatch) -> None:
+    monkeypatch.setenv("APP_PASSWORD", "geheim")
+    client, calls = client_factory()
+    assert client.post("/api/places/autocomplete", json={"input": "Haupt"}).status_code == 401
+    ok = client.post(
+        "/api/places/autocomplete", json={"input": "Haupt"}, headers={"X-App-Password": "geheim"}
+    )
+    assert ok.status_code == 200
+    assert len(calls) == 1
+
+
+def test_autocomplete_rejects_short_input(client_factory) -> None:
+    client, calls = client_factory()
+    assert client.post("/api/places/autocomplete", json={"input": "ab"}).status_code == 422
+    assert calls == []
+
+
+def test_usage_guard_is_atomic_per_month() -> None:
+    store = MemoryUsageStore()
+    guard = UsageGuard(load_settings(), store)
+    month = current_month()
+    assert store.reserve(month, "routes", 5, 6)
+    assert not store.reserve(month, "routes", 2, 6)
+    assert store.reserve(month, "routes", 1, 6)
+    assert store.reserve("1999-01", "routes", 6, 6)  # anderer Monat, eigener Zähler
+    assert guard.overview()["routes"]["used"] == 6
+
+
+def test_settings_defaults(monkeypatch) -> None:
+    s = load_settings()
+    assert s.free and s.max_stops == 12 and s.matrix_elements_per_month == 9000
+    monkeypatch.setenv("MAX_STOPS", "30")
+    assert load_settings().max_stops == 12  # im Kostenlos-Modus nie mehr als 12
+    monkeypatch.setenv("COST_MODE", "full")
+    assert load_settings().max_stops == 25
+
+
+def test_addresses_fixture_has_six_stops() -> None:
+    assert len(ADDRESSES) == 6

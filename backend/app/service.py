@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 
+from .config import Settings
 from .costs import (
     CostParameters,
     TravelMatrix,
@@ -12,7 +13,7 @@ from .costs import (
     summarize_route,
     unreachable_legs,
 )
-from .google_routes import LegRoute, RoutesClient
+from .google_routes import GoogleApiError, LegRoute, RoutesClient
 from .maps_links import build_maps_urls
 from .models import (
     LatLng,
@@ -23,6 +24,7 @@ from .models import (
     Stop,
 )
 from .optimizer import solve_open_tsp
+from .usage import MATRIX, ROUTES, UsageGuard
 
 
 class OptimizationError(ValueError):
@@ -123,9 +125,30 @@ def _assemble_geometry(
     return primary, alternative, locations, warnings
 
 
-async def optimize(request: OptimizeRequest, client: RoutesClient) -> OptimizeResponse:
+def _essentials_geometry(leg: LegRoute, n: int) -> tuple[RouteGeometry, list[LatLng | None]]:
+    primary = RouteGeometry(
+        label="Optimierte Hauptroute",
+        distance_km=leg.primary_distance_m / 1000,
+        driving_minutes=leg.primary_duration_s / 60,
+        path=leg.path_primary,
+    )
+    locations = list(leg.stop_locations[:n]) + [None] * max(0, n - len(leg.stop_locations))
+    return primary, locations
+
+
+async def optimize(
+    request: OptimizeRequest,
+    client: RoutesClient,
+    settings: Settings,
+    usage: UsageGuard,
+) -> OptimizeResponse:
     stops = request.stops
     n = len(stops)
+    if n > settings.max_stops:
+        raise OptimizationError(
+            f"Höchstens {settings.max_stops} Stopps je Tour"
+            + (" im Kostenlos-Modus." if settings.free else ".")
+        )
     service = [s.service_time_minutes for s in stops]
     params = CostParameters(
         fuel_consumption_l_per_100km=request.fuel_consumption_l_per_100km,
@@ -134,7 +157,8 @@ async def optimize(request: OptimizeRequest, client: RoutesClient) -> OptimizeRe
     )
 
     # 1) Distanz- und Fahrzeitmatrix (Geokodierung der Adressen erfolgt in der Routes API)
-    matrix = await client.compute_matrix(stops)
+    usage.reserve(MATRIX, n * n)  # Abrechnung je Element: Start- x Zielpunkte
+    matrix = await client.compute_matrix(stops, traffic_aware=not settings.free)
     unresolved = _unresolvable_stops(matrix)
     if unresolved:
         names = ", ".join(f"„{stops[k].address}“" for k in unresolved)
@@ -160,10 +184,24 @@ async def optimize(request: OptimizeRequest, client: RoutesClient) -> OptimizeRe
     optimized = summarize_route(order, matrix, service, params)
     savings = compute_savings(original, optimized)
 
-    # 4) Detailrouten inkl. spritsparender Alternative für die optimierte Reihenfolge
+    # 4) Detailroute(n) für die optimierte Reihenfolge
     ordered = [stops[i] for i in order]
-    leg_results = await client.compute_legs(ordered, request.emission_type.value)
-    primary, alternative, locations, warnings = _assemble_geometry(leg_results, ordered)
+    alternative: RouteGeometry | None = None
+    if settings.free:
+        # Eine Anfrage mit Zwischenzielen, ohne Verkehr und Alternativen (Essentials)
+        warnings: list[str] = []
+        usage.reserve(ROUTES, 1)
+        try:
+            leg = await client.compute_route_essentials(ordered)
+            primary, locations = _essentials_geometry(leg, n)
+        except GoogleApiError as exc:
+            primary, locations = None, [None] * n
+            warnings.append(f"Detailroute für die Karte nicht verfügbar: {exc}")
+    else:
+        # Je Abschnitt eine Anfrage inkl. spritsparender bzw. alternativer Route
+        usage.reserve(ROUTES, n - 1)
+        leg_results = await client.compute_legs(ordered, request.emission_type.value)
+        primary, alternative, locations, warnings = _assemble_geometry(leg_results, ordered)
 
     urls = build_maps_urls(ordered)
     if len(urls) > 1:

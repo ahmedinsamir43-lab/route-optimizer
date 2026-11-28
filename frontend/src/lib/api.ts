@@ -1,9 +1,28 @@
 import type { OptimizeRequest, OptimizeResponse } from "./types";
 
+export interface UsageCounter {
+  used: number;
+  limit: number;
+}
+
 export interface Health {
   status: string;
   api_key_configured: boolean;
   password_required: boolean;
+  cost_mode: "free" | "full";
+  max_stops: number;
+  usage: {
+    matrix_elements: UsageCounter;
+    routes: UsageCounter;
+    autocomplete: UsageCounter;
+  } | null;
+}
+
+export interface AddressSuggestion {
+  place_id: string;
+  text: string;
+  main: string;
+  secondary: string;
 }
 
 async function errorMessage(response: Response): Promise<string> {
@@ -55,4 +74,24 @@ export async function optimizeRoute(
   });
   if (!response.ok) throw new Error(await errorMessage(response));
   return (await response.json()) as OptimizeResponse;
+}
+
+/** Adressvorschläge über das Backend (zählt gegen das monatliche Freikontingent). */
+export async function fetchSuggestions(
+  input: string,
+  sessionToken: string,
+  password: string,
+  signal?: AbortSignal,
+): Promise<AddressSuggestion[]> {
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (password) headers["X-App-Password"] = password;
+  const response = await fetch("/api/places/autocomplete", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ input, session_token: sessionToken }),
+    signal,
+  });
+  if (!response.ok) throw new Error(await errorMessage(response));
+  const payload = (await response.json()) as { suggestions: AddressSuggestion[] };
+  return payload.suggestions;
 }

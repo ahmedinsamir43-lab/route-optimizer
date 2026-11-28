@@ -26,6 +26,23 @@ jobs:
       - name: Tests
         run: pytest -q
 
+  kill-switch:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: deploy/kill_switch
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt pytest
+      - name: Tests
+        run: pytest -q
+      - name: Skripte prüfen
+        working-directory: deploy
+        run: bash -n cloudrun.sh && bash -n kill-switch.sh
+
   frontend:
     runs-on: ubuntu-latest
     defaults:

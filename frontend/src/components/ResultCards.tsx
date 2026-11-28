@@ -112,7 +112,7 @@ export function ResultCards({ result }: { result: OptimizeResponse }) {
         />
       </div>
       <p className="text-xs text-fg-subtle">
-        Vergleich auf Basis der Distanz-/Zeitmatrix (Live-Verkehr) zwischen eingegebener und
+        Vergleich auf Basis der Distanz- und Fahrzeitmatrix von Google zwischen eingegebener und
         optimierter Reihenfolge. Aufenthaltszeiten gesamt: {formatDuration(p.service_minutes)}.
       </p>
     </section>

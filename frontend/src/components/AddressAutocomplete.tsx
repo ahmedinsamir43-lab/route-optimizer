@@ -1,15 +1,9 @@
 "use client";
 
-import { useMapsLibrary } from "@vis.gl/react-google-maps";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 
-interface Suggestion {
-  placeId: string;
-  text: string;
-  main: string;
-  secondary: string;
-  prediction: google.maps.places.PlacePrediction;
-}
+import { useAccessPassword } from "@/lib/access";
+import { fetchSuggestions, type AddressSuggestion } from "@/lib/api";
 
 interface Props {
   value: string;
@@ -18,90 +12,97 @@ interface Props {
   onChange: (address: string, placeId?: string) => void;
 }
 
-const DEBOUNCE_MS = 250;
+const DEBOUNCE_MS = 400;
+const MIN_CHARS = 4;
+
+function newSessionToken(): string {
+  try {
+    return crypto.randomUUID();
+  } catch {
+    return `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  }
+}
 
 /**
- * Adressfeld mit Autovervollständigung über die Places API (New)
- * (AutocompleteSuggestion.fetchAutocompleteSuggestions). Ohne geladene Places-Bibliothek
- * funktioniert es als einfaches Textfeld.
+ * Adressfeld mit Vorschlägen. Die Anfragen laufen über das Backend (Places API New),
+ * damit jede Anfrage gegen das monatliche Freikontingent gezählt wird. Wartezeit und
+ * Mindestlänge halten die Zahl der Anfragen niedrig. Ohne Vorschläge funktioniert das
+ * Feld als einfaches Textfeld.
  */
 export function AddressAutocomplete({ value, placeholder, ariaLabel, onChange }: Props) {
-  const places = useMapsLibrary("places");
-  const [suggestions, setSuggestions] = useState<Suggestion[]>([]);
+  const password = useAccessPassword();
+  const [suggestions, setSuggestions] = useState<AddressSuggestion[]>([]);
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState(-1);
-  const tokenRef = useRef<google.maps.places.AutocompleteSessionToken | null>(null);
+  const [hint, setHint] = useState<string | null>(null);
+  const tokenRef = useRef<string | null>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const requestRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+  const lastQueryRef = useRef("");
+  const inputRef = useRef<HTMLInputElement>(null);
   const listId = useId();
 
   useEffect(
     () => () => {
       if (timerRef.current) clearTimeout(timerRef.current);
+      abortRef.current?.abort();
     },
     [],
   );
 
-  const fetchSuggestions = useCallback(
+  const requestSuggestions = useCallback(
     (input: string) => {
       if (timerRef.current) clearTimeout(timerRef.current);
-      if (!places || input.trim().length < 3) {
+      const query = input.trim();
+      if (query.length < MIN_CHARS) {
         setSuggestions([]);
+        lastQueryRef.current = "";
         return;
       }
       timerRef.current = setTimeout(async () => {
-        const requestId = ++requestRef.current;
-        tokenRef.current ??= new places.AutocompleteSessionToken();
+        if (query === lastQueryRef.current) return; // keine doppelte Anfrage
+        lastQueryRef.current = query;
+        abortRef.current?.abort();
+        const controller = new AbortController();
+        abortRef.current = controller;
+        tokenRef.current ??= newSessionToken();
         try {
-          const { suggestions: result } =
-            await places.AutocompleteSuggestion.fetchAutocompleteSuggestions({
-              input,
-              sessionToken: tokenRef.current,
-              language: "de",
-              region: "de",
-            });
-          if (requestId !== requestRef.current) return; // veraltete Antwort
-          setSuggestions(
-            result
-              .map((s) => s.placePrediction)
-              .filter((p): p is google.maps.places.PlacePrediction => p !== null)
-              .map((p) => ({
-                placeId: p.placeId,
-                text: p.text.toString(),
-                main: p.mainText?.toString() ?? p.text.toString(),
-                secondary: p.secondaryText?.toString() ?? "",
-                prediction: p,
-              })),
+          const result = await fetchSuggestions(
+            query,
+            tokenRef.current,
+            password,
+            controller.signal,
           );
+          setSuggestions(result);
+          setHint(null);
           setActive(-1);
-          setOpen(true);
-        } catch {
+          // Nur öffnen, wenn das Feld noch bearbeitet wird (verspätete Antworten ignorieren)
+          setOpen(document.activeElement === inputRef.current);
+        } catch (err) {
+          if (controller.signal.aborted) return;
+          lastQueryRef.current = ""; // fehlgeschlagene Anfrage später erneut zulassen
           setSuggestions([]);
+          const message = err instanceof Error ? err.message : "";
+          setHint(
+            /Passwort/i.test(message)
+              ? "Für Adressvorschläge zuerst das Zugangspasswort eingeben."
+              : /Freikontingent/i.test(message)
+                ? "Monatliches Kontingent für Vorschläge ausgeschöpft – Adresse bitte ausschreiben."
+                : null,
+          );
         }
       }, DEBOUNCE_MS);
     },
-    [places],
+    [password],
   );
 
-  const select = useCallback(
-    async (s: Suggestion) => {
-      setOpen(false);
-      setSuggestions([]);
-      onChange(s.text, s.placeId);
-      // Der Abruf von Place-Details schließt die Autocomplete-Sitzung ab (Abrechnung je
-      // Sitzung) und liefert die normierte Anschrift.
-      try {
-        const place = s.prediction.toPlace();
-        await place.fetchFields({ fields: ["formattedAddress"] });
-        if (place.formattedAddress) onChange(place.formattedAddress, s.placeId);
-      } catch {
-        /* Anzeige-Text bleibt erhalten */
-      } finally {
-        tokenRef.current = null;
-      }
-    },
-    [onChange],
-  );
+  const select = (s: AddressSuggestion) => {
+    setOpen(false);
+    setSuggestions([]);
+    tokenRef.current = null; // Sitzung endet mit der Auswahl
+    lastQueryRef.current = s.text;
+    onChange(s.text, s.place_id);
+  };
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (!open || suggestions.length === 0) return;
@@ -114,7 +115,7 @@ export function AddressAutocomplete({ value, placeholder, ariaLabel, onChange }:
     } else if (e.key === "Enter" && active >= 0) {
       e.preventDefault();
       const s = suggestions[active];
-      if (s) void select(s);
+      if (s) select(s);
     } else if (e.key === "Escape") {
       setOpen(false);
     }
@@ -125,6 +126,7 @@ export function AddressAutocomplete({ value, placeholder, ariaLabel, onChange }:
   return (
     <div className="relative min-w-0 flex-1">
       <input
+        ref={inputRef}
         type="text"
         role="combobox"
         aria-label={ariaLabel}
@@ -137,13 +139,14 @@ export function AddressAutocomplete({ value, placeholder, ariaLabel, onChange }:
         placeholder={placeholder}
         onChange={(e) => {
           onChange(e.target.value, undefined);
-          fetchSuggestions(e.target.value);
+          requestSuggestions(e.target.value);
         }}
         onKeyDown={onKeyDown}
         onFocus={() => suggestions.length > 0 && setOpen(true)}
         onBlur={() => setTimeout(() => setOpen(false), 150)}
         className="w-full rounded-md border border-line-strong bg-surface px-2.5 py-1.5 text-sm text-fg placeholder:text-fg-subtle focus:border-accent focus:ring-2 focus:ring-accent/30 focus:outline-none"
       />
+      {hint && !expanded && <p className="mt-1 text-[11px] text-fg-subtle">{hint}</p>}
       {expanded && (
         <ul
           id={listId}
@@ -152,13 +155,13 @@ export function AddressAutocomplete({ value, placeholder, ariaLabel, onChange }:
         >
           {suggestions.map((s, i) => (
             <li
-              key={s.placeId}
+              key={s.place_id}
               id={`${listId}-${i}`}
               role="option"
               aria-selected={i === active}
               onMouseDown={(e) => {
                 e.preventDefault();
-                void select(s);
+                select(s);
               }}
               className={`cursor-pointer px-3 py-1.5 ${i === active ? "bg-accent-soft" : "hover:bg-surface-2"}`}
             >

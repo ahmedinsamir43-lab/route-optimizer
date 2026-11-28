@@ -13,6 +13,7 @@ from .models import LatLng, Stop
 from .polyline import decode_polyline
 
 MATRIX_URL = "https://routes.googleapis.com/distanceMatrix/v2:computeRouteMatrix"
+AUTOCOMPLETE_URL = "https://places.googleapis.com/v1/places:autocomplete"
 ROUTES_URL = "https://routes.googleapis.com/directions/v2:computeRoutes"
 
 MATRIX_FIELD_MASK = "originIndex,destinationIndex,duration,distanceMeters,status,condition"
@@ -102,6 +103,8 @@ class LegRoute:
     end: LatLng | None
     path_primary: list[LatLng] = field(default_factory=list)
     path_alternative: list[LatLng] = field(default_factory=list)
+    # Nur bei Routen mit Zwischenzielen: Standorte aller Stopps in Fahrtreihenfolge
+    stop_locations: list[LatLng | None] = field(default_factory=list)
 
 
 def _latlng(location: dict[str, Any] | None) -> LatLng | None:
@@ -187,14 +190,18 @@ class RoutesClient:
             "X-Goog-FieldMask": field_mask,
         }
 
-    async def compute_matrix(self, stops: list[Stop]) -> TravelMatrix:
+    async def compute_matrix(self, stops: list[Stop], traffic_aware: bool = True) -> TravelMatrix:
+        """Matrix aller Stopps. Abrechnung je Element (Anzahl Start- x Zielpunkte).
+
+        traffic_aware=False: Fahrzeiten ohne Verkehrslage, SKU-Stufe Essentials.
+        traffic_aware=True:  Live-Verkehr zur aktuellen Abfahrtszeit, SKU-Stufe Pro.
+        """
         points = [{"waypoint": waypoint(s)} for s in stops]
         body = {
             "origins": points,
             "destinations": points,
             "travelMode": "DRIVE",
-            # Verkehrsabhängige Fahrzeiten zur aktuellen Abfahrtszeit (Live-Verkehr).
-            "routingPreference": "TRAFFIC_AWARE",
+            "routingPreference": "TRAFFIC_AWARE" if traffic_aware else "TRAFFIC_UNAWARE",
             "languageCode": self._language,
             "regionCode": self._region,
             "units": "METRIC",
@@ -266,3 +273,122 @@ class RoutesClient:
             for a, b in zip(ordered_stops, ordered_stops[1:], strict=False)
         ]
         return await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def compute_route_essentials(self, ordered_stops: list[Stop]) -> LegRoute:
+        """Eine Detailroute über alle Stopps (SKU-Stufe Essentials).
+
+        Ohne Verkehrslage, ohne Alternativrouten und mit höchstens 10 Zwischenzielen,
+        damit die Anfrage als „Compute Routes Essentials“ abgerechnet wird.
+        """
+        if len(ordered_stops) > 12:
+            raise GoogleApiError("Kostenlos-Modus: höchstens 10 Zwischenziele je Route")
+        body = {
+            "origin": waypoint(ordered_stops[0]),
+            "destination": waypoint(ordered_stops[-1]),
+            "intermediates": [waypoint(s) for s in ordered_stops[1:-1]],
+            "travelMode": "DRIVE",
+            "routingPreference": "TRAFFIC_UNAWARE",
+            "languageCode": self._language,
+            "regionCode": self._region,
+            "units": "METRIC",
+        }
+        response = await self._http.post(
+            ROUTES_URL, json=body, headers=self._headers(ESSENTIALS_ROUTES_FIELD_MASK)
+        )
+        if response.status_code != 200:
+            raise GoogleApiError(
+                f"computeRoutes fehlgeschlagen: {_error_message(response)}",
+                response.status_code,
+            )
+        routes = response.json().get("routes") or []
+        if not routes:
+            raise GoogleApiError("computeRoutes lieferte keine Route")
+        return route_from_essentials(routes[0])
+
+    async def autocomplete(
+        self, text: str, session_token: str | None = None, region: str = "de"
+    ) -> list[dict[str, str]]:
+        """Adressvorschläge über Places API (New), serverseitig und damit zählbar."""
+        body: dict[str, Any] = {
+            "input": text,
+            "languageCode": self._language,
+            "includedRegionCodes": [region],
+        }
+        if session_token:
+            body["sessionToken"] = session_token
+        response = await self._http.post(
+            AUTOCOMPLETE_URL,
+            json=body,
+            headers=self._headers(
+                "suggestions.placePrediction.placeId,"
+                "suggestions.placePrediction.text.text,"
+                "suggestions.placePrediction.structuredFormat"
+            ),
+        )
+        if response.status_code != 200:
+            raise GoogleApiError(
+                f"Places Autocomplete fehlgeschlagen: {_error_message(response)}",
+                response.status_code,
+            )
+        return parse_autocomplete(response.json())
+
+
+ESSENTIALS_ROUTES_FIELD_MASK = ",".join(
+    [
+        "routes.distanceMeters",
+        "routes.duration",
+        "routes.polyline.encodedPolyline",
+        "routes.legs.startLocation",
+        "routes.legs.endLocation",
+    ]
+)
+
+
+def route_from_essentials(route: dict[str, Any]) -> LegRoute:
+    """Wandelt eine Route mit Zwischenzielen in die gemeinsame Darstellung um.
+
+    Die Standorte aller Stopps stehen in den Abschnitten (legs) der Route.
+    """
+    poly = (route.get("polyline") or {}).get("encodedPolyline", "")
+    legs = route.get("legs") or []
+    path = decode_polyline(poly)
+    stop_locations: list[LatLng | None] = []
+    if legs:
+        stop_locations = [_latlng(legs[0].get("startLocation"))]
+        stop_locations += [_latlng(item.get("endLocation")) for item in legs]
+    return LegRoute(
+        primary_polyline=poly,
+        primary_distance_m=int(route.get("distanceMeters", 0)),
+        primary_duration_s=parse_duration(route.get("duration")),
+        primary_fuel_microliters=None,
+        alternative_polyline=poly,
+        alternative_distance_m=int(route.get("distanceMeters", 0)),
+        alternative_duration_s=parse_duration(route.get("duration")),
+        alternative_fuel_microliters=None,
+        alternative_kind="NONE",
+        start=_latlng(legs[0].get("startLocation")) if legs else None,
+        end=_latlng(legs[-1].get("endLocation")) if legs else None,
+        path_primary=path,
+        path_alternative=path,
+        stop_locations=stop_locations,
+    )
+
+
+def parse_autocomplete(payload: dict[str, Any]) -> list[dict[str, str]]:
+    result = []
+    for suggestion in payload.get("suggestions") or []:
+        prediction = suggestion.get("placePrediction") or {}
+        place_id = prediction.get("placeId")
+        text = (prediction.get("text") or {}).get("text", "")
+        if not place_id or not text:
+            continue
+        structured = prediction.get("structuredFormat") or {}
+        result.append(
+            {
+                "place_id": place_id,
+                "text": text,
+                "main": (structured.get("mainText") or {}).get("text", text),
+                "secondary": (structured.get("secondaryText") or {}).get("text", ""),
+            }
+        )
+    return result

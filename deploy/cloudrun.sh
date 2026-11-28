@@ -7,9 +7,14 @@
 #   PROJECT_ID=mein-projekt ./deploy/cloudrun.sh
 #
 # Optionale Variablen:
+#   COST_MODE         free (Standard): nur kostenfreie Google-Kontingente, Monatszähler in
+#                     Firestore, Karte über OpenStreetMap, kein Browserschlüssel.
+#                     full: Live-Verkehr, Alternativrouten, Google-Karte (kann Kosten erzeugen)
 #   REGION            Standard europe-west3 (Frankfurt)
-#   MAPS_MAP_ID       Map-ID für Advanced Markers (sonst DEMO_MAP_ID)
-#   RATE_LIMIT_PER_MINUTE, DAILY_REQUEST_LIMIT  Schutz vor Kostenmissbrauch
+#   MAPS_MAP_ID       Map-ID für Advanced Markers (nur COST_MODE=full)
+#   RATE_LIMIT_PER_MINUTE, DAILY_REQUEST_LIMIT  Schutz vor Missbrauch
+#   FREE_MATRIX_ELEMENTS_PER_MONTH, FREE_ROUTES_PER_MONTH, FREE_AUTOCOMPLETE_PER_MONTH
+#                     Monatsgrenzen (Standard je 9000, unter den 10 000 freien Ereignissen)
 set -euo pipefail
 
 PROJECT_ID="${PROJECT_ID:?PROJECT_ID setzen, z. B. PROJECT_ID=mein-projekt ./deploy/cloudrun.sh}"
@@ -17,8 +22,13 @@ REGION="${REGION:-europe-west3}"
 BACKEND_SERVICE="${BACKEND_SERVICE:-route-optimizer-api}"
 FRONTEND_SERVICE="${FRONTEND_SERVICE:-route-optimizer}"
 MAPS_MAP_ID="${MAPS_MAP_ID:-}"
+COST_MODE="${COST_MODE:-free}"
 RATE_LIMIT_PER_MINUTE="${RATE_LIMIT_PER_MINUTE:-10}"
-DAILY_REQUEST_LIMIT="${DAILY_REQUEST_LIMIT:-500}"
+DAILY_REQUEST_LIMIT="${DAILY_REQUEST_LIMIT:-300}"
+FREE_MATRIX_ELEMENTS_PER_MONTH="${FREE_MATRIX_ELEMENTS_PER_MONTH:-9000}"
+FREE_ROUTES_PER_MONTH="${FREE_ROUTES_PER_MONTH:-9000}"
+FREE_AUTOCOMPLETE_PER_MONTH="${FREE_AUTOCOMPLETE_PER_MONTH:-9000}"
+case "$COST_MODE" in free | full) ;; *) echo "COST_MODE muss free oder full sein." >&2; exit 1 ;; esac
 SECRET_MAPS_KEY="route-optimizer-maps-server-key"
 SECRET_PASSWORD="route-optimizer-app-password"
 BROWSER_KEY_ID="route-optimizer-browser"
@@ -29,23 +39,29 @@ gcloud config set project "$PROJECT_ID" >/dev/null
 echo "==> APIs aktivieren"
 gcloud services enable \
   run.googleapis.com cloudbuild.googleapis.com artifactregistry.googleapis.com \
-  secretmanager.googleapis.com apikeys.googleapis.com \
-  routes.googleapis.com maps-backend.googleapis.com places.googleapis.com
+  secretmanager.googleapis.com apikeys.googleapis.com firestore.googleapis.com \
+  routes.googleapis.com places.googleapis.com
+if [ "$COST_MODE" = "full" ]; then
+  gcloud services enable maps-backend.googleapis.com
+fi
 
 PROJECT_NUMBER="$(gcloud projects describe "$PROJECT_ID" --format='value(projectNumber)')"
 RUNTIME_SA="${PROJECT_NUMBER}-compute@developer.gserviceaccount.com"
 
 SERVER_KEY_ID="route-optimizer-server"
 
-# Erzeugt einen Serverschlüssel, der nur die Routes API aufrufen darf, und gibt ihn aus.
+SERVER_KEY_NAME="projects/${PROJECT_ID}/locations/global/keys/${SERVER_KEY_ID}"
+
+# Erzeugt einen Serverschlüssel, der nur Routes API und Places API (Adressvorschläge)
+# aufrufen darf, und gibt ihn aus. Er verlässt das Backend nie.
 create_server_key() {
-  local name="projects/${PROJECT_ID}/locations/global/keys/${SERVER_KEY_ID}"
-  if ! gcloud services api-keys describe "$name" >/dev/null 2>&1; then
+  if ! gcloud services api-keys describe "$SERVER_KEY_NAME" >/dev/null 2>&1; then
     gcloud services api-keys create --key-id="$SERVER_KEY_ID" \
       --display-name="Route Optimizer Server" \
-      --api-target=service=routes.googleapis.com >/dev/null 2>&1
+      --api-target=service=routes.googleapis.com \
+      --api-target=service=places.googleapis.com >/dev/null 2>&1
   fi
-  gcloud services api-keys get-key-string "$name" --format='value(keyString)'
+  gcloud services api-keys get-key-string "$SERVER_KEY_NAME" --format='value(keyString)'
 }
 
 # Liest einen geheimen Wert verdeckt von der Tastatur (Abbruch mit Meldung statt stumm).
@@ -113,34 +129,78 @@ fi
 ensure_secret "$SECRET_PASSWORD" "Zugangspasswort" "" "${APP_PASSWORD:-}"
 echo "    Zugangspasswort gespeichert."
 
+# Bereits vorhandener, automatisch erzeugter Serverschlüssel: Places API ergänzen
+if gcloud services api-keys describe "$SERVER_KEY_NAME" >/dev/null 2>&1; then
+  echo "==> Serverschlüssel: Routes API + Places API freigeben"
+  gcloud services api-keys update "$SERVER_KEY_NAME" \
+    --api-target=service=routes.googleapis.com \
+    --api-target=service=places.googleapis.com >/dev/null
+fi
+
+echo "==> Firestore (Monatszähler für das Freikontingent)"
+if ! gcloud firestore databases describe --database="(default)" >/dev/null 2>&1; then
+  gcloud firestore databases create --database="(default)" --location="$REGION" \
+    --type=firestore-native >/dev/null
+fi
+gcloud projects add-iam-policy-binding "$PROJECT_ID" \
+  --member="serviceAccount:${RUNTIME_SA}" --role=roles/datastore.user \
+  --condition=None >/dev/null
+
 echo "==> Backend bereitstellen ($BACKEND_SERVICE)"
-# --max-instances 1: Ratenbegrenzung und Tageskontingent liegen im Speicher einer Instanz
+# --max-instances 1 und min 0: Kosten nur bei Nutzung, im Cloud-Run-Freikontingent
 gcloud run deploy "$BACKEND_SERVICE" \
   --source backend --region "$REGION" --allow-unauthenticated \
-  --max-instances 1 --memory 1Gi --cpu 1 --timeout 120 \
+  --min-instances 0 --max-instances 1 --memory 512Mi --cpu 1 --timeout 120 \
   --set-secrets "GOOGLE_MAPS_API_KEY=${SECRET_MAPS_KEY}:latest,APP_PASSWORD=${SECRET_PASSWORD}:latest" \
-  --set-env-vars "RATE_LIMIT_PER_MINUTE=${RATE_LIMIT_PER_MINUTE},DAILY_REQUEST_LIMIT=${DAILY_REQUEST_LIMIT}"
+  --set-env-vars "^;^COST_MODE=${COST_MODE};USAGE_STORE=firestore;RATE_LIMIT_PER_MINUTE=${RATE_LIMIT_PER_MINUTE};DAILY_REQUEST_LIMIT=${DAILY_REQUEST_LIMIT};FREE_MATRIX_ELEMENTS_PER_MONTH=${FREE_MATRIX_ELEMENTS_PER_MONTH};FREE_ROUTES_PER_MONTH=${FREE_ROUTES_PER_MONTH};FREE_AUTOCOMPLETE_PER_MONTH=${FREE_AUTOCOMPLETE_PER_MONTH}"
 BACKEND_URL="$(gcloud run services describe "$BACKEND_SERVICE" --region "$REGION" --format='value(status.url)')"
 
 echo "==> Frontend bereitstellen ($FRONTEND_SERVICE)"
+# --set-env-vars ersetzt alle Variablen: im Kostenlos-Modus entfällt MAPS_BROWSER_API_KEY
 gcloud run deploy "$FRONTEND_SERVICE" \
   --source frontend --region "$REGION" --allow-unauthenticated \
-  --max-instances 3 --memory 512Mi --cpu 1 \
+  --min-instances 0 --max-instances 1 --memory 512Mi --cpu 1 \
   --set-env-vars "BACKEND_URL=${BACKEND_URL},MAPS_MAP_ID=${MAPS_MAP_ID}"
 FRONTEND_URL="$(gcloud run services describe "$FRONTEND_SERVICE" --region "$REGION" --format='value(status.url)')"
 
-echo "==> Browserschlüssel (nur Maps JavaScript API + Places API, nur für ${FRONTEND_URL})"
-KEY_NAME="projects/${PROJECT_ID}/locations/global/keys/${BROWSER_KEY_ID}"
-if ! gcloud services api-keys describe "$KEY_NAME" >/dev/null 2>&1; then
-  gcloud services api-keys create --key-id="$BROWSER_KEY_ID" \
-    --display-name="Route Optimizer Browser" \
-    --api-target=service=maps-backend.googleapis.com \
-    --api-target=service=places.googleapis.com \
-    --allowed-referrers="${FRONTEND_URL}/*"
+BROWSER_KEY_NAME="projects/${PROJECT_ID}/locations/global/keys/${BROWSER_KEY_ID}"
+if [ "$COST_MODE" = "full" ]; then
+  echo "==> Browserschlüssel (nur Maps JavaScript API, nur für ${FRONTEND_URL})"
+  if ! gcloud services api-keys describe "$BROWSER_KEY_NAME" >/dev/null 2>&1; then
+    gcloud services api-keys create --key-id="$BROWSER_KEY_ID" \
+      --display-name="Route Optimizer Browser" \
+      --api-target=service=maps-backend.googleapis.com \
+      --allowed-referrers="${FRONTEND_URL}/*"
+  fi
+  BROWSER_KEY="$(gcloud services api-keys get-key-string "$BROWSER_KEY_NAME" --format='value(keyString)')"
+  gcloud run services update "$FRONTEND_SERVICE" --region "$REGION" \
+    --update-env-vars "MAPS_BROWSER_API_KEY=${BROWSER_KEY}" >/dev/null
+elif gcloud services api-keys describe "$BROWSER_KEY_NAME" >/dev/null 2>&1; then
+  # Kostenlos-Modus: Ein öffentlich sichtbarer Browserschlüssel wäre ein Kostenrisiko
+  echo "==> Kostenlos-Modus: nicht mehr benötigten Browserschlüssel löschen"
+  gcloud services api-keys delete "$BROWSER_KEY_NAME" --quiet >/dev/null
 fi
-BROWSER_KEY="$(gcloud services api-keys get-key-string "$KEY_NAME" --format='value(keyString)')"
-gcloud run services update "$FRONTEND_SERVICE" --region "$REGION" \
-  --update-env-vars "MAPS_BROWSER_API_KEY=${BROWSER_KEY}" >/dev/null
+
+echo "==> Speicher klein halten (Container-Images, Quellarchive)"
+POLICY_FILE="$(mktemp)"
+cat >"$POLICY_FILE" <<'JSON'
+[
+  {"name": "delete-old", "action": {"type": "Delete"},
+   "condition": {"tagState": "any", "olderThan": "1d"}},
+  {"name": "keep-latest", "action": {"type": "Keep"},
+   "mostRecentVersions": {"keepCount": 1}}
+]
+JSON
+gcloud artifacts repositories set-cleanup-policies cloud-run-source-deploy \
+  --location="$REGION" --policy="$POLICY_FILE" --no-dry-run >/dev/null ||
+  echo "    Hinweis: Bereinigungsregel für Container-Images nicht gesetzt (siehe README)."
+LIFECYCLE_FILE="$(mktemp)"
+echo '{"rule": [{"action": {"type": "Delete"}, "condition": {"age": 1}}]}' >"$LIFECYCLE_FILE"
+SOURCE_BUCKET="gs://run-sources-${PROJECT_ID}-${REGION}"
+if gcloud storage buckets describe "$SOURCE_BUCKET" >/dev/null 2>&1; then
+  gcloud storage buckets update "$SOURCE_BUCKET" --lifecycle-file="$LIFECYCLE_FILE" >/dev/null
+fi
+rm -f "$POLICY_FILE" "$LIFECYCLE_FILE"
 
 cat <<MSG
 
@@ -148,6 +208,7 @@ Fertig.
   Webapp:  ${FRONTEND_URL}
   Backend: ${BACKEND_URL}/api/health
 
-Empfohlen: In der Cloud Console unter "Google Maps Platform > Kontingente" Tageslimits
-für Routes API und Places API setzen und ein Budget mit Warnung anlegen.
+Kostenmodus: ${COST_MODE}
+Empfohlen (einmalig): automatische Notabschaltung bei Kosten einrichten:
+  PROJECT_ID=${PROJECT_ID} ./deploy/kill-switch.sh
 MSG

@@ -38,14 +38,14 @@ Webapp zur Optimierung der Besuchsreihenfolge einer Tour nach **Fahrzeit**, **Fa
    | API | Zweck |
    |---|---|
    | **Routes API** | `computeRouteMatrix` (Distanz-/Fahrzeitmatrix, Live-Verkehr) und `computeRoutes` (Detailrouten, Alternativ- und spritsparende Route). Die Adressen geokodiert die Routes API selbst; eine separate Geocoding API ist nicht erforderlich. |
-   | **Maps JavaScript API** | Interaktive Karte, Polylinien, Advanced Markers |
-   | **Places API (New)** | Adress-Autovervollständigung und Place-Details |
+   | **Places API (New)** | Adressvorschläge (über das Backend) |
+   | **Maps JavaScript API** | Google-Karte – nur im erweiterten Modus (`COST_MODE=full`) |
 
 3. Schlüssel:
-   - **Serverschlüssel** (`GOOGLE_MAPS_API_KEY`): nur auf die *Routes API* beschränken. Er verbleibt im Backend und erreicht den Browser nie.
-   - **Browserschlüssel** (`MAPS_BROWSER_API_KEY`): auf *Maps JavaScript API* und *Places API (New)* sowie auf den HTTP-Referrer der Webapp beschränken. Er ist im Browser sichtbar. Das Deploy-Skript legt ihn mit diesen Beschränkungen an.
+   - **Serverschlüssel** (`GOOGLE_MAPS_API_KEY`): auf *Routes API* und *Places API (New)* beschränkt. Er verbleibt im Backend und erreicht den Browser nie. Das Deploy-Skript erzeugt ihn auf Wunsch automatisch.
+   - **Browserschlüssel** (`MAPS_BROWSER_API_KEY`): nur im erweiterten Modus, beschränkt auf die *Maps JavaScript API* und den HTTP-Referrer der Webapp.
 4. Optional eine **Map-ID** (JavaScript, Vektor) anlegen (`MAPS_MAP_ID`); ohne sie wird `DEMO_MAP_ID` verwendet.
-5. Unter *Google Maps Platform → Kontingente* Tageslimits setzen und unter *Abrechnung → Budgets* eine Budgetwarnung anlegen.
+5. Kostenschutz: Kostenlos-Modus und Notabschaltung (Abschnitt 4).
 
 ## 2. Lokal starten
 
@@ -98,11 +98,13 @@ PROJECT_ID=<ihre-projekt-id> ./deploy/cloudrun.sh
 Das Skript
 
 1. aktiviert die benötigten APIs,
-2. fragt Serverschlüssel und Zugangspasswort ab und legt beide im **Secret Manager** ab,
-3. baut und startet das Backend (`route-optimizer-api`, Region `europe-west3`, höchstens eine Instanz),
-4. baut und startet das Frontend (`route-optimizer`),
-5. erzeugt einen auf die Frontend-URL beschränkten Browserschlüssel und hinterlegt ihn,
+2. fragt Serverschlüssel (Enter = automatisch erzeugen, beschränkt auf Routes API und Places API) und Zugangspasswort ab und legt beide im **Secret Manager** ab,
+3. legt die Firestore-Datenbank für die Monatszähler an,
+4. baut und startet Backend (`route-optimizer-api`) und Frontend (`route-optimizer`) in `europe-west3`, je höchstens eine Instanz, ohne dauerhaft laufende Instanz,
+5. setzt Bereinigungsregeln für Container-Images und Quellarchive,
 6. gibt die URL der Webapp aus.
+
+Standard ist der **Kostenlos-Modus** (Abschnitt 4). Den erweiterten Modus mit Live-Verkehr, Alternativrouten und Google-Karte aktiviert `COST_MODE=full PROJECT_ID=… ./deploy/cloudrun.sh`; er kann Kosten verursachen.
 
 Aktualisierungen nach Codeänderungen: Skript erneut ausführen; vorhandene Secrets und Schlüssel werden wiederverwendet. Passwort ändern:
 
@@ -120,28 +122,67 @@ Bricht der Quell-Build mit einer Berechtigungsmeldung ab, benötigt das Standard
 
 | Dienst | Variable | Bedeutung |
 |---|---|---|
-| Backend | `GOOGLE_MAPS_API_KEY` (Secret) | Serverschlüssel Routes API |
+| Backend | `GOOGLE_MAPS_API_KEY` (Secret) | Serverschlüssel Routes API und Places API |
 | Backend | `APP_PASSWORD` (Secret) | Zugangspasswort; leer = offen |
+| Backend | `COST_MODE` | `free` (Standard) oder `full` |
+| Backend | `USAGE_STORE` | `firestore` (Cloud Run) oder `memory` (lokal) |
+| Backend | `FREE_MATRIX_ELEMENTS_PER_MONTH` | Monatsgrenze Matrixelemente (Standard 9 000) |
+| Backend | `FREE_ROUTES_PER_MONTH` | Monatsgrenze Detailrouten (Standard 9 000) |
+| Backend | `FREE_AUTOCOMPLETE_PER_MONTH` | Monatsgrenze Adressvorschläge (Standard 9 000) |
 | Backend | `RATE_LIMIT_PER_MINUTE` | Optimierungen je Client und Minute (Standard 10) |
-| Backend | `DAILY_REQUEST_LIMIT` | Optimierungen je Tag insgesamt (Standard 500) |
+| Backend | `DAILY_REQUEST_LIMIT` | Optimierungen je Tag und Instanz (Standard 300) |
 | Frontend | `BACKEND_URL` | URL des Backend-Dienstes |
-| Frontend | `MAPS_BROWSER_API_KEY` | Browserschlüssel (Karte, Autovervollständigung) |
-| Frontend | `MAPS_MAP_ID` | Map-ID; leer = `DEMO_MAP_ID` |
+| Frontend | `MAPS_BROWSER_API_KEY` | Browserschlüssel für die Google-Karte (nur `full`) |
+| Frontend | `MAPS_MAP_ID` | Map-ID; leer = `DEMO_MAP_ID` (nur `full`) |
 
-## 4. Sicherheit und Kosten
+## 4. Kosten und Sicherheit
 
-Jede Optimierung löst kostenpflichtige Anfragen an die Routes API aus (eine Matrixanfrage und je Abschnitt eine Routenanfrage). Der Schutz ist mehrstufig:
+### 4.1 Kostenlos-Modus (Standard)
 
-- **Zugangspasswort:** `/api/optimize` verlangt den Header `X-App-Password`. Die Oberfläche fragt das Passwort ab und prüft es zuerst über `/api/auth/check`; diese Prüfung belastet das Kontingent nicht und ist gegen Durchprobieren begrenzt (10 Versuche je Minute und IP). Das Passwort wird nur für die Dauer der Browsersitzung gespeichert.
-- **Ratenbegrenzung:** höchstens `RATE_LIMIT_PER_MINUTE` Optimierungen je Client-IP und Minute (HTTP 429 mit `Retry-After`).
-- **Tageskontingent:** höchstens `DAILY_REQUEST_LIMIT` Optimierungen je Tag.
-- **Schlüsseltrennung:** Der Serverschlüssel liegt im Secret Manager; der Browserschlüssel ist auf zwei APIs und die Domain der Webapp beschränkt.
-- **Google-seitige Kontingente und Budget** (Abschnitt 1, Schritt 5) als letzte Absicherung.
+Seit März 2025 gewährt die Google Maps Platform statt eines Monatsguthabens ein kostenfreies Kontingent **je SKU**: 10 000 Ereignisse für SKUs der Stufe *Essentials*, 5 000 für *Pro*, 1 000 für *Enterprise* ([Preisliste](https://developers.google.com/maps/billing-and-pricing/pricing)). Die Matrix wird **je Element** abgerechnet (Start- × Zielpunkte), Routen **je Anfrage**. Verkehrsabhängige Berechnungen (`TRAFFIC_AWARE`, `TRAFFIC_AWARE_OPTIMAL`) fallen unter *Pro*; *Essentials* erlaubt höchstens 10 Zwischenziele je Route ([Routes API Usage and Billing](https://developers.google.com/maps/documentation/routes/usage-and-billing)).
+
+Der Kostenlos-Modus nutzt deshalb ausschließlich *Essentials*:
+
+| Funktion | Kostenlos-Modus | Verbrauch je Optimierung (n Stopps) |
+|---|---|---|
+| Distanzmatrix | ohne Verkehrslage (`TRAFFIC_UNAWARE`) | n² Elemente (12 Stopps: 144) |
+| Detailroute | **eine** Anfrage mit Zwischenzielen, ohne Alternativen | 1 Anfrage |
+| Adressvorschläge | über das Backend (Places API New) | 1 je Eingabepause |
+| Karte | OpenStreetMap (Leaflet), kein Google-Kartenaufruf | 0 |
+| Stopps je Tour | höchstens 12 (Start, 10 Zwischenziele, Ziel) | – |
+
+**Monatszähler:** Vor jeder Google-Anfrage reserviert das Backend den Verbrauch in Firestore (`usage/<JJJJ-MM>`, Monat in der Abrechnungszeitzone America/Los_Angeles). Würde eine Grenze überschritten, unterbleibt die Anfrage (HTTP 429), und die Oberfläche meldet das ausgeschöpfte Kontingent. Die Grenzen liegen mit 9 000 unter den 10 000 freien Ereignissen. Die Oberfläche zeigt den Stand im Feld „Kostenlos-Modus“.
+
+**Übrige Google-Cloud-Dienste:** Cloud Run (ohne dauerhaft laufende Instanz), Cloud Build, Secret Manager, Firestore, Pub/Sub und Cloud Run functions bleiben bei dieser Nutzung in ihren Freikontingenten. Container-Images werden auf die jeweils neueste Version begrenzt (Artifact Registry: 0,5 GB frei), Quellarchive nach einem Tag gelöscht.
+
+**Funktionsunterschiede zum erweiterten Modus (`COST_MODE=full`):** keine Live-Verkehrslage (Fahrzeiten aus typischen Verhältnissen), keine spritsparende oder alternative Route, OpenStreetMap statt Google-Karte, höchstens 12 statt 25 Stopps.
+
+### 4.2 Notabschaltung (empfohlen, einmalig)
+
+Google Cloud kennt keine Ausgabenobergrenze; Budgets warnen nur. Die von Google beschriebene Lösung ([Disable billing usage with notifications](https://docs.cloud.google.com/billing/docs/how-to/disable-billing-with-notifications)) richtet `deploy/kill-switch.sh` ein:
+
+```bash
+PROJECT_ID=<projekt-id> ./deploy/kill-switch.sh
+```
+
+Ein Budget meldet den Kostenstand mehrmals täglich an eine Funktion; erreicht er `MAX_COST` (Standard 0,01 in der Kontowährung), trennt sie das Projekt vom Rechnungskonto. Danach ist die Webapp offline. Wieder einschalten:
+
+```bash
+gcloud billing projects link <projekt-id> --billing-account=<konto-id>
+```
+
+**Grenzen der Absicherung:** Budgetdaten treffen mit Verzögerung von mehreren Stunden ein; Kosten in diesem Zeitraum kann die Abschaltung nicht verhindern. Die Monatszähler der App verhindern solche Kosten für die Maps-APIs bereits vorher; die Notabschaltung ist die zweite Sicherung, etwa gegen Fehlkonfigurationen.
+
+### 4.3 Zugangsschutz
+
+- **Zugangspasswort:** `/api/optimize` und `/api/places/autocomplete` verlangen den Header `X-App-Password`. Die Prüfung über `/api/auth/check` belastet die Kontingente nicht und ist gegen Durchprobieren begrenzt (10 Versuche je Minute und IP). Das Passwort wird nur für die Dauer der Browsersitzung gespeichert.
+- **Ratenbegrenzung:** höchstens `RATE_LIMIT_PER_MINUTE` Optimierungen und 60 Adressvorschläge je Client-IP und Minute.
+- **Schlüssel:** Im Kostenlos-Modus gibt es keinen Browserschlüssel; der Serverschlüssel liegt im Secret Manager, ist auf Routes API und Places API beschränkt und verlässt das Backend nicht.
 
 ## 5. Oberfläche
 
 - **Dunkles Design** als Standard; der Umschalter oben rechts wechselt zum hellen Design, die Wahl bleibt im Browser gespeichert. Ein Inline-Skript setzt das Thema vor dem ersten Rendern, sodass beim Laden kein Wechsel sichtbar wird. Die Google-Karte folgt dem Thema (`colorScheme`).
-- **Karte:** optimierte Hauptroute (blau), spritsparende bzw. alternative Route (grün gestrichelt), nummerierte Stopps (Start grün, Ziel rot). Ohne gültigen Browserschlüssel, auch bei Ablehnung durch Google (`gm_authFailure`), zeigt die App dieselben Routen auf einer **OpenStreetMap-Ersatzkarte** (Leaflet, Kacheln von tile.openstreetmap.org gemäß deren Nutzungsrichtlinie). Für einen stark frequentierten Betrieb ist ein eigener Kachelanbieter vorzusehen.
+- **Karte:** optimierte Hauptroute (blau), im erweiterten Modus zusätzlich spritsparende bzw. alternative Route (grün gestrichelt), nummerierte Stopps (Start grün, Ziel rot). Im Kostenlos-Modus, ohne gültigen Browserschlüssel und bei Ablehnung durch Google (`gm_authFailure`) zeigt die App die Routen auf **OpenStreetMap** (Leaflet, Kacheln von tile.openstreetmap.org gemäß deren Nutzungsrichtlinie). Für einen stark frequentierten Betrieb ist ein eigener Kachelanbieter vorzusehen.
 
 ## 6. Fachliches Modell
 
@@ -177,6 +218,8 @@ OR-Tools Routing mit der Eröffnungsheuristik *Path Cheapest Arc* und der Metahe
 
 ### 6.5 API-Ablauf
 
+Im Kostenlos-Modus entfallen in Schritt 1 die Verkehrslage (`TRAFFIC_UNAWARE`) und in Schritt 4 die Einzelabfragen: Es gibt genau eine `computeRoutes`-Anfrage mit Zwischenzielen, ohne Alternativ- und Referenzrouten (Abschnitt 4.1). Die folgende Beschreibung gilt für den erweiterten Modus.
+
 1. `computeRouteMatrix` (`routingPreference: TRAFFIC_AWARE`, Abfahrt jetzt): n × n-Matrix aus Distanz (m) und Fahrzeit (s).
 2. Vorher-Berechnung aller Kennzahlen für die eingegebene Reihenfolge.
 3. Optimierung mit OR-Tools gemäß Modus.
@@ -198,7 +241,9 @@ Aussagen mit **[zu verifizieren]** beruhen auf dem Kenntnisstand zur Google-Doku
 | A7 | Höchstens 25 Stopps. | Für Wegpunkte als Adresse oder Place-ID begrenzt `computeRouteMatrix` die Summe aus Start- und Zielpunkten auf 50. **[zu verifizieren]** |
 | A8 | Ein Google-Maps-Link enthält höchstens 9 Zwischenziele; längere Touren werden in mehrere Links geteilt. | Grenze der Maps URLs; mobile Browser können weniger Wegpunkte unterstützen. **[zu verifizieren]** |
 | A9 | Nicht auffindbare Adressen werden daran erkannt, dass der Stopp in der Matrix mit keinem anderen Stopp verbunden ist (HTTP 422). | Die Routes API meldet Geokodierungsfehler elementweise. |
-| A10 | Ratenbegrenzung und Tageskontingent werden im Arbeitsspeicher einer Backend-Instanz gezählt. | Wirksam nur bei genau einer Instanz (`--max-instances 1`); nach einem Neustart beginnen die Zähler neu. Die Client-IP stammt aus `X-Forwarded-For` und ist fälschbar; maßgeblich bleiben Passwort und Tageskontingent. |
+| A10 | Ratenbegrenzung und Tageskontingent werden im Arbeitsspeicher einer Backend-Instanz gezählt. | Nach Skalierung auf null beginnen sie neu; die Client-IP aus `X-Forwarded-For` ist fälschbar. Die kostenrelevante Grenze bilden daher die Monatszähler in Firestore (A11). |
+| A11 | Die Monatszähler bilden die Abrechnung der Google Maps Platform nach (Matrix: n² Elemente; Route: 1 Anfrage; Vorschlag: 1 Anfrage). | Zählung konservativ: auch fehlgeschlagene Anfragen werden gezählt. Die Einordnung von Adressvorschlägen ohne abschließenden Place-Details-Abruf als einzeln abgerechnete Anfragen ist an der aktuellen Preisliste zu prüfen. **[zu verifizieren]** |
+| A12 | Im Kostenlos-Modus beruhen Fahrzeiten auf `TRAFFIC_UNAWARE`. | Die zeitoptimale Reihenfolge berücksichtigt keine aktuelle Verkehrslage; für den Reihenfolgevergleich ist das unkritisch, absolute Fahrzeiten können abweichen. |
 
 ## 8. Literatur und Quellen
 

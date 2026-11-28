@@ -6,7 +6,7 @@ import type { NextRequest } from "next/server";
  * BACKEND_URL wird zur Laufzeit gelesen, damit dasselbe Container-Image lokal und in
  * Cloud Run läuft. Weitergereicht werden nur Inhaltstyp, Zugangspasswort und Client-IP.
  */
-const ALLOWED = new Set(["health", "optimize", "auth/check"]);
+const ALLOWED = new Set(["health", "optimize", "auth/check", "places/autocomplete"]);
 const TIMEOUT_MS = 90_000;
 
 function backendUrl(): string {

@@ -1,10 +1,11 @@
 "use client";
 
 import { APIProvider } from "@vis.gl/react-google-maps";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
-import { checkPassword, fetchHealth, optimizeRoute } from "@/lib/api";
-import { formatDuration, formatKm, formatLiters } from "@/lib/format";
+import { AccessContext } from "@/lib/access";
+import { checkPassword, fetchHealth, optimizeRoute, type Health } from "@/lib/api";
+import { formatDuration, formatInt, formatKm, formatLiters } from "@/lib/format";
 import type {
   CostSettings,
   OptimizationMode,
@@ -20,7 +21,7 @@ import { RouteMap } from "./RouteMap";
 import { StopList, roleOf } from "./StopList";
 
 const PASSWORD_STORAGE_KEY = "route-optimizer:password";
-const MAX_STOPS = 25;
+const FALLBACK_MAX_STOPS = 12;
 const DEFAULT_SERVICE = 15;
 
 const INITIAL_STOPS: StopInput[] = [
@@ -85,7 +86,70 @@ interface DashboardProps {
   mapId: string;
 }
 
-function DashboardContent({ mapsApiKey, mapId }: DashboardProps) {
+interface ContentProps {
+  mapsApiKey: string;
+  mapId: string;
+  health: Health | null;
+  password: string;
+  onPasswordChange: (value: string) => void;
+  onUsageChanged: () => void;
+}
+
+const USAGE_LABELS: Record<string, string> = {
+  matrix_elements: "Distanzmatrix (Elemente)",
+  routes: "Detailrouten",
+  autocomplete: "Adressvorschläge",
+};
+
+function UsagePanel({ health }: { health: Health }) {
+  if (!health.usage) return null;
+  return (
+    <Panel title={health.cost_mode === "free" ? "Kostenlos-Modus" : "Verbrauch"}>
+      <p className="mb-3 text-xs text-fg-subtle">
+        {health.cost_mode === "free"
+          ? "Nur kostenfreie Google-Kontingente; bei Erreichen der Monatsgrenze sperrt die App bis zum Monatswechsel."
+          : "Erweiterter Modus mit Live-Verkehr und Alternativrouten; kann Kosten verursachen."}
+      </p>
+      <ul className="flex flex-col gap-2.5">
+        {Object.entries(health.usage).map(([key, c]) => {
+          const share = c.limit > 0 ? Math.min(1, c.used / c.limit) : 1;
+          return (
+            <li key={key} className="text-xs text-fg-muted">
+              <div className="mb-1 flex justify-between gap-2">
+                <span>{USAGE_LABELS[key] ?? key}</span>
+                <span className="tabular-nums">
+                  {formatInt(c.used)} / {formatInt(c.limit)}
+                </span>
+              </div>
+              <div
+                className="h-1.5 overflow-hidden rounded-full bg-surface-3"
+                role="progressbar"
+                aria-label={`${USAGE_LABELS[key] ?? key} diesen Monat`}
+                aria-valuemin={0}
+                aria-valuemax={c.limit}
+                aria-valuenow={c.used}
+              >
+                <div
+                  className={`h-full rounded-full ${share >= 0.9 ? "bg-bad" : "bg-accent"}`}
+                  style={{ width: `${share * 100}%` }}
+                />
+              </div>
+            </li>
+          );
+        })}
+      </ul>
+    </Panel>
+  );
+}
+
+function DashboardContent({
+  mapsApiKey,
+  mapId,
+  health,
+  password,
+  onPasswordChange,
+  onUsageChanged,
+}: ContentProps) {
   const [stops, setStops] = useState<StopInput[]>(INITIAL_STOPS);
   const [roundTrip, setRoundTrip] = useState(false);
   const [bulkService, setBulkService] = useState(DEFAULT_SERVICE);
@@ -100,11 +164,12 @@ function DashboardContent({ mapsApiKey, mapId }: DashboardProps) {
   const [resultRoundTrip, setResultRoundTrip] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [passwordRequired, setPasswordRequired] = useState(false);
-  const [password, setPassword] = useState("");
   const [passwordError, setPasswordError] = useState(false);
   const [googleMapFailed, setGoogleMapFailed] = useState(false);
   const nextId = useRef(INITIAL_STOPS.length + 1);
+  const passwordRequired = health?.password_required ?? false;
+  const maxStops = health?.max_stops ?? FALLBACK_MAX_STOPS;
+  const googleMapEnabled = health?.cost_mode === "full" && Boolean(mapsApiKey);
 
   // Google ruft gm_authFailure auf, wenn der Browserschlüssel ungültig oder nicht
   // freigeschaltet ist; dann auf die OpenStreetMap-Karte ausweichen.
@@ -117,25 +182,8 @@ function DashboardContent({ mapsApiKey, mapId }: DashboardProps) {
     };
   }, [mapsApiKey]);
 
-  // Beim Laden prüfen, ob das Backend ein Zugangspasswort verlangt.
-  useEffect(() => {
-    let active = true;
-    fetchHealth()
-      .then((health) => {
-        if (!active || !health.password_required) return;
-        setPasswordRequired(true);
-        setPassword(readStoredPassword());
-      })
-      .catch(() => {
-        /* Fehler zeigt sich spätestens beim Optimieren */
-      });
-    return () => {
-      active = false;
-    };
-  }, []);
-
   const addStop = () => {
-    if (stops.length >= MAX_STOPS) return;
+    if (stops.length >= maxStops) return;
     const stop: StopInput = {
       id: `s${nextId.current++}`,
       address: "",
@@ -163,6 +211,7 @@ function DashboardContent({ mapsApiKey, mapId }: DashboardProps) {
     settingsValid &&
     filled === stops.length &&
     stops.length >= 2 &&
+    stops.length + (roundTrip ? 1 : 0) <= maxStops &&
     (!passwordRequired || password.length > 0);
 
   const submit = async (e: React.FormEvent) => {
@@ -188,6 +237,7 @@ function DashboardContent({ mapsApiKey, mapId }: DashboardProps) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setLoading(false);
+      onUsageChanged();
     }
   };
 
@@ -198,6 +248,29 @@ function DashboardContent({ mapsApiKey, mapId }: DashboardProps) {
     <div className="mx-auto grid w-full max-w-[1600px] gap-4 p-4 lg:grid-cols-[minmax(380px,460px)_1fr]">
       {/* Eingabebereich */}
       <form onSubmit={submit} className="flex flex-col gap-4" noValidate>
+        {passwordRequired && (
+          <Panel>
+            <label className="flex flex-col gap-1 text-xs text-fg-muted">
+              Zugangspasswort
+              <input
+                type="password"
+                autoComplete="current-password"
+                value={password}
+                aria-invalid={passwordError}
+                onChange={(e) => {
+                  onPasswordChange(e.target.value);
+                  setPasswordError(false);
+                }}
+                className={`rounded-md border bg-surface px-2.5 py-1.5 text-sm text-fg focus:ring-2 focus:ring-accent/30 focus:outline-none ${
+                  passwordError ? "border-bad" : "border-line-strong focus:border-accent"
+                }`}
+              />
+              <span className="text-[11px] text-fg-subtle">
+                Wird für Adressvorschläge und die Optimierung benötigt.
+              </span>
+            </label>
+          </Panel>
+        )}
         <Panel title="Stopps">
           <StopList
             stops={stops}
@@ -209,7 +282,7 @@ function DashboardContent({ mapsApiKey, mapId }: DashboardProps) {
             <button
               type="button"
               onClick={addStop}
-              disabled={stops.length >= MAX_STOPS}
+              disabled={stops.length + (roundTrip ? 1 : 0) >= maxStops}
               className="rounded-md border border-line-strong bg-surface px-3 py-1.5 text-sm font-medium text-fg-muted hover:bg-surface-2 disabled:opacity-40"
             >
               + Zwischenstopp
@@ -248,7 +321,8 @@ function DashboardContent({ mapsApiKey, mapId }: DashboardProps) {
           <p className="mt-2 text-xs text-fg-subtle">
             Reihenfolge per Ziehen am Griff ändern. Erster Eintrag = Start
             {roundTrip ? ", Ziel = Start" : ", letzter Eintrag = Ziel"}; optimiert werden die
-            Zwischenstopps. Höchstens {MAX_STOPS} Stopps.
+            Zwischenstopps. Höchstens {maxStops} Stopps
+            {roundTrip ? " (Rückkehr zum Start zählt mit)" : ""}.
           </p>
         </Panel>
 
@@ -258,24 +332,6 @@ function DashboardContent({ mapsApiKey, mapId }: DashboardProps) {
 
         <Panel>
           <ModeToggle value={mode} onChange={setMode} />
-          {passwordRequired && (
-            <label className="mt-4 flex flex-col gap-1 text-xs text-fg-muted">
-              Zugangspasswort
-              <input
-                type="password"
-                autoComplete="current-password"
-                value={password}
-                aria-invalid={passwordError}
-                onChange={(e) => {
-                  setPassword(e.target.value);
-                  setPasswordError(false);
-                }}
-                className={`rounded-md border bg-surface px-2.5 py-1.5 text-sm text-fg focus:ring-2 focus:ring-accent/30 focus:outline-none ${
-                  passwordError ? "border-bad" : "border-line-strong focus:border-accent"
-                }`}
-              />
-            </label>
-          )}
           <button
             type="submit"
             disabled={!canSubmit}
@@ -292,6 +348,8 @@ function DashboardContent({ mapsApiKey, mapId }: DashboardProps) {
             </p>
           )}
         </Panel>
+
+        {health && <UsagePanel health={health} />}
       </form>
 
       {/* Ergebnis und Karte */}
@@ -315,7 +373,7 @@ function DashboardContent({ mapsApiKey, mapId }: DashboardProps) {
 
         <div className="grid min-h-0 flex-1 gap-4 xl:grid-cols-[1fr_300px]">
           <div className="min-h-[440px]">
-            {mapsApiKey && !googleMapFailed ? (
+            {googleMapEnabled && !googleMapFailed ? (
               <RouteMap result={result} roundTrip={resultRoundTrip} mapId={mapId} />
             ) : (
               <OsmRouteMap
@@ -323,8 +381,10 @@ function DashboardContent({ mapsApiKey, mapId }: DashboardProps) {
                 roundTrip={resultRoundTrip}
                 note={
                   googleMapFailed
-                    ? "Google-Karte nicht verfügbar (Browserschlüssel ungültig oder Maps JavaScript API nicht aktiviert) – Ersatzkarte OpenStreetMap."
-                    : "Ersatzkarte OpenStreetMap – für die Google-Karte MAPS_BROWSER_API_KEY oder GOOGLE_MAPS_API_KEY setzen."
+                    ? "Google-Karte nicht verfügbar (Browserschlüssel ungültig) – Karte: OpenStreetMap."
+                    : health?.cost_mode === "full"
+                      ? "Karte: OpenStreetMap – für die Google-Karte MAPS_BROWSER_API_KEY setzen."
+                      : "Kostenfreie Karte: OpenStreetMap"
                 }
               />
             )}
@@ -357,7 +417,7 @@ function DashboardContent({ mapsApiKey, mapId }: DashboardProps) {
               </Panel>
 
               {primary && (
-                <Panel title="Routenvarianten (Google)">
+                <Panel title={alt ? "Routenvarianten (Google)" : "Route (Google)"}>
                   <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs text-fg-muted">
                     <dt className="font-medium text-accent-text">Hauptroute</dt>
                     <dd className="tabular-nums">
@@ -387,9 +447,11 @@ function DashboardContent({ mapsApiKey, mapId }: DashboardProps) {
                       Google liefert keine von der Hauptroute abweichende Alternative.
                     </p>
                   )}
-                  <p className="mt-2 text-[11px] text-fg-subtle">
-                    Verbrauchsschätzung (≈) durch Google, unabhängig vom eingegebenen Verbrauch.
-                  </p>
+                  {primary.fuel_liters_estimate != null && (
+                    <p className="mt-2 text-[11px] text-fg-subtle">
+                      Verbrauchsschätzung (≈) durch Google, unabhängig vom eingegebenen Verbrauch.
+                    </p>
+                  )}
                 </Panel>
               )}
 
@@ -419,10 +481,52 @@ function DashboardContent({ mapsApiKey, mapId }: DashboardProps) {
 }
 
 export function Dashboard({ mapsApiKey, mapId }: DashboardProps) {
-  if (!mapsApiKey) return <DashboardContent mapsApiKey="" mapId={mapId} />;
+  const [health, setHealth] = useState<Health | null>(null);
+  const [password, setPassword] = useState("");
+
+  const refreshHealth = useCallback(() => {
+    fetchHealth()
+      .then(setHealth)
+      .catch(() => {
+        /* Fehler zeigt sich spätestens beim Optimieren */
+      });
+  }, []);
+
+  // Konfiguration (Kostenmodus, Stopp-Grenze, Passwortpflicht) beim Laden abrufen
+  useEffect(() => {
+    let active = true;
+    fetchHealth()
+      .then((h) => {
+        if (!active) return;
+        setHealth(h);
+        if (h.password_required) setPassword(readStoredPassword());
+      })
+      .catch(() => {
+        /* Fehler zeigt sich spätestens beim Optimieren */
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const content = (
+    <AccessContext value={password}>
+      <DashboardContent
+        mapsApiKey={mapsApiKey}
+        mapId={mapId}
+        health={health}
+        password={password}
+        onPasswordChange={setPassword}
+        onUsageChanged={refreshHealth}
+      />
+    </AccessContext>
+  );
+
+  // Google Maps JavaScript nur im erweiterten Modus laden (im Kostenlos-Modus: OpenStreetMap)
+  if (health?.cost_mode !== "full" || !mapsApiKey) return content;
   return (
     <APIProvider apiKey={mapsApiKey} language="de" region="DE">
-      <DashboardContent mapsApiKey={mapsApiKey} mapId={mapId} />
+      {content}
     </APIProvider>
   );
 }

@@ -16,11 +16,14 @@ import httpx
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
 
+from app.config import Settings, load_settings
 from app.google_routes import GoogleApiError, RoutesClient
 from app.models import OptimizeRequest, OptimizeResponse
-from app.security import guard, guard_auth_check, password_required
+from app.security import guard, guard_auth_check, guard_autocomplete, password_required
 from app.service import OptimizationError, optimize
+from app.usage import AUTOCOMPLETE, UsageGuard, get_store
 
 # Gemeinsame .env im Projektordner (route-optimizer/.env), optional überschrieben durch
 # backend/.env. Bereits gesetzte Umgebungsvariablen haben Vorrang.
@@ -56,13 +59,51 @@ def get_routes_client() -> RoutesClient:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
+def get_settings() -> Settings:
+    return load_settings()
+
+
+def get_usage(settings: Annotated[Settings, Depends(get_settings)]) -> UsageGuard:
+    return UsageGuard(settings, get_store(settings))
+
+
 @app.get("/api/health")
-def health() -> dict[str, object]:
+def health(
+    settings: Annotated[Settings, Depends(get_settings)],
+    usage: Annotated[UsageGuard, Depends(get_usage)],
+) -> dict[str, object]:
+    try:
+        overview: dict[str, dict[str, int]] | None = usage.overview()
+    except Exception:  # Zählerspeicher nicht erreichbar: Status trotzdem melden
+        overview = None
     return {
         "status": "ok",
         "api_key_configured": bool(os.getenv("GOOGLE_MAPS_API_KEY")),
         "password_required": password_required(),
+        "cost_mode": settings.cost_mode,
+        "max_stops": settings.max_stops,
+        "usage": overview,
     }
+
+
+class AutocompleteRequest(BaseModel):
+    input: str = Field(..., min_length=3, max_length=200)
+    session_token: str | None = Field(None, max_length=100)
+
+
+@app.post("/api/places/autocomplete", dependencies=[Depends(guard_autocomplete)])
+async def places_autocomplete(
+    body: AutocompleteRequest,
+    client: Annotated[RoutesClient, Depends(get_routes_client)],
+    usage: Annotated[UsageGuard, Depends(get_usage)],
+) -> dict[str, list[dict[str, str]]]:
+    usage.reserve(AUTOCOMPLETE, 1)
+    try:
+        return {"suggestions": await client.autocomplete(body.input.strip(), body.session_token)}
+    except GoogleApiError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=504, detail=f"Places API nicht erreichbar: {exc}") from exc
 
 
 @app.post("/api/auth/check", dependencies=[Depends(guard_auth_check)])
@@ -72,10 +113,13 @@ def auth_check() -> dict[str, bool]:
 
 @app.post("/api/optimize", response_model=OptimizeResponse, dependencies=[Depends(guard)])
 async def optimize_route(
-    request: OptimizeRequest, client: Annotated[RoutesClient, Depends(get_routes_client)]
+    request: OptimizeRequest,
+    client: Annotated[RoutesClient, Depends(get_routes_client)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    usage: Annotated[UsageGuard, Depends(get_usage)],
 ) -> OptimizeResponse:
     try:
-        return await optimize(request, client)
+        return await optimize(request, client, settings, usage)
     except OptimizationError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except GoogleApiError as exc:

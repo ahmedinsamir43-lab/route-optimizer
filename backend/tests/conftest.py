@@ -8,18 +8,33 @@ from fastapi.testclient import TestClient
 
 import main
 from app.google_routes import RoutesClient
-from app.security import auth_limiter, limiter
+from app.security import auth_limiter, autocomplete_limiter, limiter
+from app.usage import reset_memory_store
 from tests.test_api import make_handler
 
 
 @pytest.fixture(autouse=True)
 def _reset_security(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Jeder Test startet ohne Passwort und mit leeren Ratenzählern."""
+    """Jeder Test startet ohne Passwort, mit leeren Zählern und im Modus full.
+
+    Tests des Kostenlos-Modus setzen COST_MODE=free ausdrücklich.
+    """
+    monkeypatch.setenv("COST_MODE", "full")
+    monkeypatch.setenv("USAGE_STORE", "memory")
+    for name in (
+        "MAX_STOPS",
+        "FREE_MATRIX_ELEMENTS_PER_MONTH",
+        "FREE_ROUTES_PER_MONTH",
+        "FREE_AUTOCOMPLETE_PER_MONTH",
+    ):
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.delenv("APP_PASSWORD", raising=False)
     monkeypatch.delenv("RATE_LIMIT_PER_MINUTE", raising=False)
     monkeypatch.delenv("DAILY_REQUEST_LIMIT", raising=False)
     limiter.reset()
     auth_limiter.reset()
+    autocomplete_limiter.reset()
+    reset_memory_store()
 
 
 @pytest.fixture

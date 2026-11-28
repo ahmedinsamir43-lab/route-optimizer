@@ -3,7 +3,7 @@
 import type { OptimizationMode } from "@/lib/types";
 
 const OPTIONS: { value: OptimizationMode; label: string; hint: string }[] = [
-  { value: "TIME", label: "Schnellste Zeit", hint: "minimiert die Fahrzeit (Live-Verkehr)" },
+  { value: "TIME", label: "Schnellste Zeit", hint: "minimiert die Fahrzeit" },
   { value: "DISTANCE", label: "Kürzeste Strecke", hint: "minimiert die Fahrstrecke" },
   {
     value: "TOTAL_COST",
