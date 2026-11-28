@@ -35,13 +35,32 @@ gcloud services enable \
 PROJECT_NUMBER="$(gcloud projects describe "$PROJECT_ID" --format='value(projectNumber)')"
 RUNTIME_SA="${PROJECT_NUMBER}-compute@developer.gserviceaccount.com"
 
+SERVER_KEY_ID="route-optimizer-server"
+
+# Erzeugt einen Serverschlüssel, der nur die Routes API aufrufen darf, und gibt ihn aus.
+create_server_key() {
+  local name="projects/${PROJECT_ID}/locations/global/keys/${SERVER_KEY_ID}"
+  if ! gcloud services api-keys describe "$name" >/dev/null 2>&1; then
+    gcloud services api-keys create --key-id="$SERVER_KEY_ID" \
+      --display-name="Route Optimizer Server" \
+      --api-target=service=routes.googleapis.com >/dev/null 2>&1
+  fi
+  gcloud services api-keys get-key-string "$name" --format='value(keyString)'
+}
+
+# ensure_secret NAME PROMPT [GENERATOR]: legt das Secret an, falls es fehlt. Bleibt die
+# Eingabe leer und ist ein GENERATOR angegeben, wird der Wert automatisch erzeugt.
 ensure_secret() {
-  local name="$1" prompt="$2" value
+  local name="$1" prompt="$2" generator="${3:-}" value
   if gcloud secrets describe "$name" >/dev/null 2>&1; then
     echo "==> Secret $name vorhanden"
   else
     read -rsp "$prompt: " value
     echo
+    if [ -z "$value" ] && [ -n "$generator" ]; then
+      echo "    erzeuge automatisch ..."
+      value="$($generator)"
+    fi
     [ -n "$value" ] || { echo "Leerer Wert, Abbruch." >&2; exit 1; }
     printf '%s' "$value" | gcloud secrets create "$name" --replication-policy=automatic --data-file=-
   fi
@@ -50,8 +69,9 @@ ensure_secret() {
 }
 
 echo "==> Secrets (Secret Manager)"
-ensure_secret "$SECRET_MAPS_KEY" "Google-Serverschlüssel (Routes API)"
-ensure_secret "$SECRET_PASSWORD" "Zugangspasswort für die Webapp"
+ensure_secret "$SECRET_MAPS_KEY" \
+  "Google-Serverschlüssel (Routes API) – Enter = automatisch erzeugen" create_server_key
+ensure_secret "$SECRET_PASSWORD" "Zugangspasswort für die Webapp festlegen"
 
 echo "==> Backend bereitstellen ($BACKEND_SERVICE)"
 # --max-instances 1: Ratenbegrenzung und Tageskontingent liegen im Speicher einer Instanz
