@@ -72,7 +72,7 @@ function StopRow({
     <li
       ref={setNodeRef}
       style={{ transform: CSS.Transform.toString(transform), transition }}
-      className={`flex items-center gap-2 rounded-lg border bg-surface p-2 ${
+      className={`flex items-center gap-1.5 rounded-lg border bg-surface px-1.5 py-1 ${
         isDragging ? "z-20 border-accent shadow-lg" : "border-line"
       }`}
     >
@@ -118,7 +118,7 @@ function StopRow({
           aria-label={`Aufenthaltsdauer ${badge.title} in Minuten`}
           value={Number.isFinite(stop.serviceMinutes) ? stop.serviceMinutes : ""}
           onChange={(e) => onUpdate({ serviceMinutes: Math.max(0, e.target.valueAsNumber || 0) })}
-          className="w-14 rounded-md border border-line-strong px-1.5 py-1.5 text-right text-sm text-fg focus:border-accent focus:ring-2 focus:ring-accent/30 focus:outline-none"
+          className="w-12 rounded-md border border-line-strong bg-surface px-1.5 py-1 text-right text-sm text-fg focus:border-accent focus:ring-2 focus:ring-accent/30 focus:outline-none"
         />
         min
       </label>
@@ -168,7 +168,7 @@ export function StopList({ stops, roundTrip, onChange, onRemove }: Props) {
       onDragEnd={onDragEnd}
     >
       <SortableContext items={stops.map((s) => s.id)} strategy={verticalListSortingStrategy}>
-        <ol className="flex flex-col gap-2">
+        <ol className="flex flex-col gap-1">
           {stops.map((stop, index) => (
             <StopRow
               key={stop.id}

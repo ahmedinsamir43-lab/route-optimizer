@@ -57,8 +57,8 @@ export function buildRequest(
 
 function Panel({ title, children }: { title?: string; children: React.ReactNode }) {
   return (
-    <section className="rounded-xl border border-line bg-surface p-4 shadow-sm">
-      {title && <h2 className="mb-3 text-sm font-semibold text-fg">{title}</h2>}
+    <section className="rounded-xl border border-line bg-surface p-3 shadow-sm">
+      {title && <h2 className="mb-2 text-sm font-semibold text-fg">{title}</h2>}
       {children}
     </section>
   );
@@ -96,39 +96,41 @@ interface ContentProps {
 }
 
 const USAGE_LABELS: Record<string, string> = {
-  matrix_traffic_elements: "Matrix mit Live-Verkehr (Elemente)",
+  matrix_traffic_elements: "Matrix mit Live-Verkehr",
   routes_traffic: "Routen mit Live-Verkehr",
-  matrix_elements: "Matrix ohne Verkehr – Reserve (Elemente)",
-  routes: "Routen ohne Verkehr – Reserve",
+  matrix_elements: "Matrix ohne Verkehr (Reserve)",
+  routes: "Routen ohne Verkehr (Reserve)",
   autocomplete: "Adressvorschläge",
 };
 
 function UsagePanel({ health }: { health: Health }) {
   if (!health.usage) return null;
+  const free = health.cost_mode === "free";
   return (
-    <Panel title={health.cost_mode === "free" ? "Kostenlos-Modus" : "Verbrauch"}>
-      <p className="mb-3 text-xs text-fg-subtle">
-        {health.cost_mode === "free"
+    <Panel title={free ? "Kostenlos-Modus" : "Verbrauch"}>
+      <p className="mb-2 text-[11px] leading-snug text-fg-subtle">
+        {free
           ? health.live_traffic
-            ? "Nur kostenfreie Google-Kontingente. Live-Verkehr, solange sein Monatskontingent reicht; danach Reserve ohne Verkehr. Ist auch die Reserve verbraucht, sperrt die App bis zum Monatswechsel."
-            : "Nur kostenfreie Google-Kontingente; bei Erreichen der Monatsgrenze sperrt die App bis zum Monatswechsel."
-          : "Erweiterter Modus mit Live-Verkehr und Alternativrouten; kann Kosten verursachen."}
+            ? "Nur kostenfreie Kontingente. Live-Verkehr bis zur Monatsgrenze, danach ohne Verkehr; erst dann Sperre bis Monatswechsel."
+            : "Nur kostenfreie Kontingente; bei Erreichen der Monatsgrenze Sperre bis Monatswechsel."
+          : "Erweiterter Modus; kann Kosten verursachen."}
       </p>
-      <ul className="flex flex-col gap-2.5">
+      <ul className="flex flex-col gap-1.5">
         {Object.entries(health.usage).map(([key, c]) => {
           const share = c.limit > 0 ? Math.min(1, c.used / c.limit) : 1;
+          const label = USAGE_LABELS[key] ?? key;
           return (
-            <li key={key} className="text-xs text-fg-muted">
-              <div className="mb-1 flex justify-between gap-2">
-                <span>{USAGE_LABELS[key] ?? key}</span>
-                <span className="tabular-nums">
+            <li key={key} className="text-[11px] text-fg-muted">
+              <div className="mb-0.5 flex justify-between gap-2">
+                <span className="truncate">{label}</span>
+                <span className="shrink-0 tabular-nums">
                   {formatInt(c.used)} / {formatInt(c.limit)}
                 </span>
               </div>
               <div
-                className="h-1.5 overflow-hidden rounded-full bg-surface-3"
+                className="h-1 overflow-hidden rounded-full bg-surface-3"
                 role="progressbar"
-                aria-label={`${USAGE_LABELS[key] ?? key} diesen Monat`}
+                aria-label={`${label} diesen Monat`}
                 aria-valuemin={0}
                 aria-valuemax={c.limit}
                 aria-valuenow={c.used}
@@ -248,30 +250,92 @@ function DashboardContent({
   const primary = result?.primary_route;
   const alt = result?.alternative_route;
 
+  const order = result && (
+    <Panel title="Optimierte Reihenfolge">
+      <ol className="flex flex-col gap-1 text-xs">
+        {result.stops.map((s, i) => (
+          <li key={`${s.position}-${s.input_index}`} className="flex gap-1.5">
+            <span className="w-4 shrink-0 text-right font-semibold text-accent-text tabular-nums">
+              {s.position}.
+            </span>
+            <span className="min-w-0 text-fg">
+              {s.address}
+              {s.service_time_minutes > 0 && (
+                <span className="text-fg-subtle"> · {s.service_time_minutes} min</span>
+              )}
+              {i > 0 && result.optimized.legs[i - 1] && (
+                <span className="block text-[11px] text-fg-subtle">
+                  +{formatKm(result.optimized.legs[i - 1]!.distance_km)},{" "}
+                  {formatDuration(result.optimized.legs[i - 1]!.driving_minutes)} Fahrt
+                </span>
+              )}
+            </span>
+          </li>
+        ))}
+      </ol>
+    </Panel>
+  );
+
+  const routeInfo = primary && (
+    <Panel title={alt ? "Routenvarianten (Google)" : "Route (Google)"}>
+      <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs text-fg-muted">
+        <dt className="font-medium text-accent-text">Hauptroute</dt>
+        <dd className="tabular-nums">
+          {formatKm(primary.distance_km)} · {formatDuration(primary.driving_minutes)}
+          {primary.fuel_liters_estimate != null && (
+            <span className="block text-fg-subtle">
+              ≈ {formatLiters(primary.fuel_liters_estimate)} Kraftstoff
+            </span>
+          )}
+        </dd>
+        {alt && alt.differs_from_primary && (
+          <>
+            <dt className="font-medium text-good">{alt.label}</dt>
+            <dd className="tabular-nums">
+              {formatKm(alt.distance_km)} · {formatDuration(alt.driving_minutes)}
+              {alt.fuel_liters_estimate != null && (
+                <span className="block text-fg-subtle">
+                  ≈ {formatLiters(alt.fuel_liters_estimate)} Kraftstoff
+                </span>
+              )}
+            </dd>
+          </>
+        )}
+      </dl>
+      {alt && !alt.differs_from_primary && (
+        <p className="mt-2 text-[11px] text-fg-subtle">
+          Google liefert keine von der Hauptroute abweichende Alternative.
+        </p>
+      )}
+    </Panel>
+  );
+
   return (
-    <div className="mx-auto grid w-full max-w-[1600px] gap-4 p-4 lg:grid-cols-[minmax(380px,460px)_1fr]">
-      {/* Eingabebereich */}
-      <form onSubmit={submit} className="flex flex-col gap-4" noValidate>
+    <div className="mx-auto grid w-full max-w-[1600px] gap-3 p-3 lg:grid-cols-[minmax(340px,400px)_minmax(0,1fr)] xl:min-h-0 xl:flex-1 xl:grid-cols-[minmax(340px,390px)_minmax(0,1fr)_minmax(250px,290px)] xl:grid-rows-[minmax(0,1fr)]">
+      {/* Spalte 1: Eingabe (scrollt bei vielen Stopps intern) */}
+      <form
+        onSubmit={submit}
+        className="flex flex-col gap-2 xl:min-h-0 xl:overflow-y-auto xl:pr-1"
+        noValidate
+      >
         {passwordRequired && (
           <Panel>
-            <label className="flex flex-col gap-1 text-xs text-fg-muted">
-              Zugangspasswort
+            <label className="flex items-center gap-2 text-xs text-fg-muted">
+              <span className="shrink-0">Zugangspasswort</span>
               <input
                 type="password"
                 autoComplete="current-password"
                 value={password}
                 aria-invalid={passwordError}
+                title="Wird für Adressvorschläge und die Optimierung benötigt."
                 onChange={(e) => {
                   onPasswordChange(e.target.value);
                   setPasswordError(false);
                 }}
-                className={`rounded-md border bg-surface px-2.5 py-1.5 text-sm text-fg focus:ring-2 focus:ring-accent/30 focus:outline-none ${
+                className={`min-w-0 flex-1 rounded-md border bg-surface px-2 py-1 text-sm text-fg focus:ring-2 focus:ring-accent/30 focus:outline-none ${
                   passwordError ? "border-bad" : "border-line-strong focus:border-accent"
                 }`}
               />
-              <span className="text-[11px] text-fg-subtle">
-                Wird für Adressvorschläge und die Optimierung benötigt.
-              </span>
             </label>
           </Panel>
         )}
@@ -282,51 +346,48 @@ function DashboardContent({
             onChange={setStops}
             onRemove={(id) => setStops((prev) => prev.filter((s) => s.id !== id))}
           />
-          <div className="mt-3 flex flex-wrap items-center gap-2">
+          <div className="mt-2 flex flex-wrap items-center gap-2">
             <button
               type="button"
               onClick={addStop}
               disabled={stops.length + (roundTrip ? 1 : 0) >= maxStops}
-              className="rounded-md border border-line-strong bg-surface px-3 py-1.5 text-sm font-medium text-fg-muted hover:bg-surface-2 disabled:opacity-40"
+              className="rounded-md border border-line-strong bg-surface px-2.5 py-1 text-xs font-medium text-fg-muted hover:bg-surface-2 disabled:opacity-40"
             >
               + Zwischenstopp
             </button>
-            <label className="ml-auto flex items-center gap-2 text-sm text-fg-muted">
+            <label className="ml-auto flex items-center gap-1.5 text-xs text-fg-muted">
               <input
                 type="checkbox"
                 checked={roundTrip}
                 onChange={(e) => setRoundTrip(e.target.checked)}
-                className="h-4 w-4 rounded border-line-strong accent-accent"
+                className="h-3.5 w-3.5 rounded border-line-strong accent-accent"
               />
               Rundtour (zurück zum Start)
             </label>
           </div>
-          <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-line pt-3">
-            <label className="flex items-center gap-1 text-sm text-fg-muted">
-              <input
-                type="number"
-                min={0}
-                max={1440}
-                value={bulkService}
-                aria-label="Aufenthaltsdauer für alle Zwischenstopps in Minuten"
-                onChange={(e) => setBulkService(Math.max(0, e.target.valueAsNumber || 0))}
-                className="w-16 rounded-md border border-line-strong px-1.5 py-1.5 text-right text-sm text-fg"
-              />
-              min
-            </label>
+          <div className="mt-2 flex items-center gap-1.5 border-t border-line pt-2">
+            <input
+              type="number"
+              min={0}
+              max={1440}
+              value={bulkService}
+              aria-label="Aufenthaltsdauer für alle Zwischenstopps in Minuten"
+              onChange={(e) => setBulkService(Math.max(0, e.target.valueAsNumber || 0))}
+              className="w-12 rounded-md border border-line-strong bg-surface px-1.5 py-1 text-right text-sm text-fg"
+            />
+            <span className="text-xs text-fg-subtle">min</span>
             <button
               type="button"
               onClick={applyBulkService}
-              className="rounded-md bg-surface-2 px-3 py-1.5 text-sm font-medium text-fg-muted hover:bg-surface-3"
+              className="min-w-0 flex-1 truncate rounded-md bg-surface-2 px-2 py-1 text-xs font-medium text-fg-muted hover:bg-surface-3"
+              title="Aufenthaltsdauer für alle Zwischenstopps übernehmen"
             >
               Aufenthaltsdauer für alle Zwischenstopps übernehmen
             </button>
           </div>
-          <p className="mt-2 text-xs text-fg-subtle">
-            Reihenfolge per Ziehen am Griff ändern. Erster Eintrag = Start
-            {roundTrip ? ", Ziel = Start" : ", letzter Eintrag = Ziel"}; optimiert werden die
-            Zwischenstopps. Höchstens {maxStops} Stopps
-            {roundTrip ? " (Rückkehr zum Start zählt mit)" : ""}.
+          <p className="mt-1.5 truncate text-[11px] text-fg-subtle">
+            Reihenfolge per Griff ziehen · Erster = Start,{" "}
+            {roundTrip ? "Ziel = Start" : "letzter = Ziel"} · max. {maxStops} Stopps
           </p>
         </Panel>
 
@@ -339,147 +400,82 @@ function DashboardContent({
           <button
             type="submit"
             disabled={!canSubmit}
-            className="mt-4 w-full rounded-lg bg-accent px-4 py-2.5 text-sm font-semibold text-on-accent shadow-sm hover:bg-accent-hover disabled:cursor-not-allowed disabled:bg-surface-3 disabled:text-fg-subtle"
+            className="mt-3 w-full rounded-lg bg-accent px-4 py-2 text-sm font-semibold text-on-accent shadow-sm hover:bg-accent-hover disabled:cursor-not-allowed disabled:bg-surface-3 disabled:text-fg-subtle"
           >
             {loading ? "Optimiere …" : "Route optimieren"}
           </button>
           {filled < stops.length && (
-            <p className="mt-2 text-xs text-fg-subtle">Bitte alle Adressfelder ausfüllen.</p>
+            <p className="mt-1.5 text-[11px] text-fg-subtle">Bitte alle Adressfelder ausfüllen.</p>
           )}
           {error && (
-            <p role="alert" className="mt-3 rounded-md bg-bad-soft px-3 py-2 text-sm text-bad">
+            <p role="alert" className="mt-2 rounded-md bg-bad-soft px-3 py-2 text-sm text-bad">
               {error}
             </p>
           )}
         </Panel>
-
-        {health && <UsagePanel health={health} />}
       </form>
 
-      {/* Ergebnis und Karte */}
-      <div className="flex min-w-0 flex-col gap-4">
+      {/* Spalte 2: Kennzahlen und Karte (Karte füllt die Resthöhe) */}
+      <div className="flex min-w-0 flex-col gap-2 xl:min-h-0">
         {result ? (
           <ResultCards result={result} />
         ) : (
-          <div className="rounded-xl border border-dashed border-line-strong bg-surface p-6 text-sm text-fg-subtle">
+          <div className="rounded-xl border border-dashed border-line-strong bg-surface px-4 py-3 text-sm text-fg-subtle">
             Adressen eingeben und „Route optimieren“ wählen. Hier erscheinen danach Fahrzeit,
             Einsatzzeit, Kilometer, Kosten und die Ersparnis gegenüber der eingegebenen Reihenfolge.
           </div>
         )}
 
         {result && result.warnings.length > 0 && (
-          <ul className="rounded-lg bg-warn-soft px-4 py-2 text-xs text-warn">
+          <ul className="rounded-lg bg-warn-soft px-3 py-1.5 text-xs text-warn">
             {result.warnings.map((w) => (
               <li key={w}>{w}</li>
             ))}
           </ul>
         )}
 
-        <div className="grid min-h-0 flex-1 gap-4 xl:grid-cols-[1fr_300px]">
-          <div className="min-h-[440px]">
-            {googleMapEnabled && !googleMapFailed ? (
-              <RouteMap result={result} roundTrip={resultRoundTrip} mapId={mapId} />
-            ) : (
-              <OsmRouteMap
-                result={result}
-                roundTrip={resultRoundTrip}
-                note={
-                  googleMapFailed
-                    ? "Google-Karte nicht verfügbar (Browserschlüssel ungültig) – Karte: OpenStreetMap."
-                    : health?.cost_mode === "full"
-                      ? "Karte: OpenStreetMap – für die Google-Karte MAPS_BROWSER_API_KEY setzen."
-                      : "Kostenfreie Karte: OpenStreetMap"
-                }
-              />
-            )}
-          </div>
-
-          {result && (
-            <aside className="flex flex-col gap-3">
-              <Panel title="Optimierte Reihenfolge">
-                <ol className="flex flex-col gap-1.5 text-sm">
-                  {result.stops.map((s, i) => (
-                    <li key={`${s.position}-${s.input_index}`} className="flex gap-2">
-                      <span className="w-5 shrink-0 text-right font-semibold text-accent-text tabular-nums">
-                        {s.position}.
-                      </span>
-                      <span className="min-w-0 text-fg">
-                        {s.address}
-                        {s.service_time_minutes > 0 && (
-                          <span className="text-fg-subtle"> · {s.service_time_minutes} min</span>
-                        )}
-                        {i > 0 && result.optimized.legs[i - 1] && (
-                          <span className="block text-xs text-fg-subtle">
-                            +{formatKm(result.optimized.legs[i - 1]!.distance_km)},{" "}
-                            {formatDuration(result.optimized.legs[i - 1]!.driving_minutes)} Fahrt
-                          </span>
-                        )}
-                      </span>
-                    </li>
-                  ))}
-                </ol>
-              </Panel>
-
-              {primary && (
-                <Panel title={alt ? "Routenvarianten (Google)" : "Route (Google)"}>
-                  <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs text-fg-muted">
-                    <dt className="font-medium text-accent-text">Hauptroute</dt>
-                    <dd className="tabular-nums">
-                      {formatKm(primary.distance_km)} · {formatDuration(primary.driving_minutes)}
-                      {primary.fuel_liters_estimate != null && (
-                        <span className="block text-fg-subtle">
-                          ≈ {formatLiters(primary.fuel_liters_estimate)} Kraftstoff
-                        </span>
-                      )}
-                    </dd>
-                    {alt && alt.differs_from_primary && (
-                      <>
-                        <dt className="font-medium text-good">{alt.label}</dt>
-                        <dd className="tabular-nums">
-                          {formatKm(alt.distance_km)} · {formatDuration(alt.driving_minutes)}
-                          {alt.fuel_liters_estimate != null && (
-                            <span className="block text-fg-subtle">
-                              ≈ {formatLiters(alt.fuel_liters_estimate)} Kraftstoff
-                            </span>
-                          )}
-                        </dd>
-                      </>
-                    )}
-                  </dl>
-                  {alt && !alt.differs_from_primary && (
-                    <p className="mt-2 text-xs text-fg-subtle">
-                      Google liefert keine von der Hauptroute abweichende Alternative.
-                    </p>
-                  )}
-                  {primary.fuel_liters_estimate != null && (
-                    <p className="mt-2 text-[11px] text-fg-subtle">
-                      Verbrauchsschätzung (≈) durch Google, unabhängig vom eingegebenen Verbrauch.
-                    </p>
-                  )}
-                </Panel>
-              )}
-
-              {result.google_maps_urls.length > 0 && (
-                <div className="flex flex-col gap-2">
-                  {result.google_maps_urls.map((url, i) => (
-                    <a
-                      key={url}
-                      href={url}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="rounded-lg bg-inverse px-4 py-2.5 text-center text-sm font-semibold text-inverse-fg hover:bg-inverse-hover"
-                    >
-                      In Google Maps öffnen
-                      {result.google_maps_urls.length > 1 &&
-                        ` (Teil ${i + 1}/${result.google_maps_urls.length})`}
-                    </a>
-                  ))}
-                </div>
-              )}
-            </aside>
+        <div className="h-[380px] sm:h-[440px] xl:h-auto xl:min-h-0 xl:flex-1">
+          {googleMapEnabled && !googleMapFailed ? (
+            <RouteMap result={result} roundTrip={resultRoundTrip} mapId={mapId} />
+          ) : (
+            <OsmRouteMap
+              result={result}
+              roundTrip={resultRoundTrip}
+              note={
+                googleMapFailed
+                  ? "Google-Karte nicht verfügbar (Browserschlüssel ungültig) – Karte: OpenStreetMap."
+                  : health?.cost_mode === "full"
+                    ? "Karte: OpenStreetMap – für die Google-Karte MAPS_BROWSER_API_KEY setzen."
+                    : "Kostenfreie Karte: OpenStreetMap"
+              }
+            />
           )}
         </div>
       </div>
+
+      {/* Spalte 3: Reihenfolge, Navigation, Kontingent */}
+      <aside className="flex flex-col gap-2 lg:col-start-2 xl:col-start-3 xl:min-h-0 xl:overflow-y-auto xl:pr-1">
+        {order}
+        {routeInfo}
+        {result && result.google_maps_urls.length > 0 && (
+          <div className="flex flex-col gap-2">
+            {result.google_maps_urls.map((url, i) => (
+              <a
+                key={url}
+                href={url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="rounded-lg bg-inverse px-4 py-2 text-center text-sm font-semibold text-inverse-fg hover:bg-inverse-hover"
+              >
+                In Google Maps öffnen
+                {result.google_maps_urls.length > 1 &&
+                  ` (Teil ${i + 1}/${result.google_maps_urls.length})`}
+              </a>
+            ))}
+          </div>
+        )}
+        {health && <UsagePanel health={health} />}
+      </aside>
     </div>
   );
 }

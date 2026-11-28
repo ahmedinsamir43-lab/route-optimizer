@@ -22,7 +22,7 @@ export function ModeToggle({
   const current = OPTIONS.find((o) => o.value === value);
   return (
     <fieldset>
-      <legend className="mb-1.5 text-sm font-semibold text-fg-muted">Optimierungsziel</legend>
+      <legend className="mb-1 text-sm font-semibold text-fg">Optimierungsziel</legend>
       <div role="radiogroup" className="grid grid-cols-3 gap-1 rounded-lg bg-surface-2 p-1">
         {OPTIONS.map((o) => (
           <button
@@ -31,7 +31,7 @@ export function ModeToggle({
             role="radio"
             aria-checked={value === o.value}
             onClick={() => onChange(o.value)}
-            className={`rounded-md px-2 py-1.5 text-xs leading-tight font-medium transition sm:text-sm ${
+            className={`rounded-md px-1.5 py-1 text-xs leading-tight font-medium transition ${
               value === o.value
                 ? "bg-surface text-accent-text shadow-sm ring-1 ring-line dark:bg-surface-3"
                 : "text-fg-muted hover:text-fg"

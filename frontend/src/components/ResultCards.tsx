@@ -18,10 +18,15 @@ const TONE = {
 
 function KpiCard({ label, value, before }: { label: string; value: string; before: string }) {
   return (
-    <div className="rounded-xl border border-line bg-surface p-3">
-      <p className="text-xs font-medium tracking-wide text-fg-subtle uppercase">{label}</p>
-      <p className="mt-1 text-xl font-semibold text-fg tabular-nums">{value}</p>
-      <p className="mt-0.5 text-xs text-fg-subtle tabular-nums">vorher: {before}</p>
+    <div className="rounded-lg border border-line bg-surface px-2.5 py-1.5">
+      <p
+        className="truncate text-[11px] font-medium tracking-wide text-fg-subtle uppercase"
+        title={label}
+      >
+        {label}
+      </p>
+      <p className="text-lg leading-snug font-semibold text-fg tabular-nums">{value}</p>
+      <p className="text-[11px] text-fg-subtle tabular-nums">vorher: {before}</p>
     </div>
   );
 }
@@ -43,16 +48,21 @@ function SavingCard({
   const prefix = tone === "bad" ? "Mehraufwand " : "";
   return (
     <div
-      className={`rounded-xl border p-3 ${
+      className={`rounded-lg border px-2.5 py-1.5 ${
         highlight ? "border-good-line bg-good-soft" : "border-line bg-surface"
       }`}
     >
-      <p className="text-xs font-medium tracking-wide text-fg-subtle uppercase">{label}</p>
-      <p className={`mt-1 text-xl font-semibold tabular-nums ${TONE[tone]}`}>
+      <p
+        className="truncate text-[11px] font-medium tracking-wide text-fg-subtle uppercase"
+        title={label}
+      >
+        {label}
+      </p>
+      <p className={`text-lg leading-snug font-semibold tabular-nums ${TONE[tone]}`}>
         {prefix}
         {text}
       </p>
-      {detail && <p className="mt-0.5 text-xs text-fg-subtle tabular-nums">{detail}</p>}
+      {detail && <p className="truncate text-[11px] text-fg-subtle tabular-nums">{detail}</p>}
     </div>
   );
 }
@@ -61,8 +71,8 @@ export function ResultCards({ result }: { result: OptimizeResponse }) {
   const { original: o, optimized: p, savings: s } = result;
   const abs = Math.abs;
   return (
-    <section aria-label="Ergebnis" className="flex flex-col gap-3">
-      <div className="grid grid-cols-2 gap-3 xl:grid-cols-4">
+    <section aria-label="Ergebnis" className="flex flex-col gap-2">
+      <div className="grid grid-cols-2 gap-2 lg:grid-cols-4">
         <KpiCard
           label="Reine Fahrzeit"
           value={formatDuration(p.driving_minutes)}
@@ -84,7 +94,7 @@ export function ResultCards({ result }: { result: OptimizeResponse }) {
           before={formatEuro(o.total_cost_eur)}
         />
       </div>
-      <div className="grid grid-cols-2 gap-3 xl:grid-cols-4">
+      <div className="grid grid-cols-2 gap-2 lg:grid-cols-4">
         <SavingCard
           label="Zeitersparnis"
           amount={s.driving_minutes}
@@ -111,7 +121,7 @@ export function ResultCards({ result }: { result: OptimizeResponse }) {
           highlight={savingTone(s.total_cost_eur) === "good"}
         />
       </div>
-      <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-fg-subtle">
+      <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-fg-subtle">
         <span
           className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 font-medium ${
             result.traffic_aware ? "bg-good-soft text-good" : "bg-surface-2 text-fg-muted"
