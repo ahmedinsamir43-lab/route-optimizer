@@ -96,8 +96,10 @@ interface ContentProps {
 }
 
 const USAGE_LABELS: Record<string, string> = {
-  matrix_elements: "Distanzmatrix (Elemente)",
-  routes: "Detailrouten",
+  matrix_traffic_elements: "Matrix mit Live-Verkehr (Elemente)",
+  routes_traffic: "Routen mit Live-Verkehr",
+  matrix_elements: "Matrix ohne Verkehr – Reserve (Elemente)",
+  routes: "Routen ohne Verkehr – Reserve",
   autocomplete: "Adressvorschläge",
 };
 
@@ -107,7 +109,9 @@ function UsagePanel({ health }: { health: Health }) {
     <Panel title={health.cost_mode === "free" ? "Kostenlos-Modus" : "Verbrauch"}>
       <p className="mb-3 text-xs text-fg-subtle">
         {health.cost_mode === "free"
-          ? "Nur kostenfreie Google-Kontingente; bei Erreichen der Monatsgrenze sperrt die App bis zum Monatswechsel."
+          ? health.live_traffic
+            ? "Nur kostenfreie Google-Kontingente. Live-Verkehr, solange sein Monatskontingent reicht; danach Reserve ohne Verkehr. Ist auch die Reserve verbraucht, sperrt die App bis zum Monatswechsel."
+            : "Nur kostenfreie Google-Kontingente; bei Erreichen der Monatsgrenze sperrt die App bis zum Monatswechsel."
           : "Erweiterter Modus mit Live-Verkehr und Alternativrouten; kann Kosten verursachen."}
       </p>
       <ul className="flex flex-col gap-2.5">

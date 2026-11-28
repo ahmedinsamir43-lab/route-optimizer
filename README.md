@@ -125,6 +125,9 @@ Bricht der Quell-Build mit einer Berechtigungsmeldung ab, benötigt das Standard
 | Backend | `GOOGLE_MAPS_API_KEY` (Secret) | Serverschlüssel Routes API und Places API |
 | Backend | `APP_PASSWORD` (Secret) | Zugangspasswort; leer = offen |
 | Backend | `COST_MODE` | `free` (Standard) oder `full` |
+| Backend | `LIVE_TRAFFIC` | Live-Verkehr im Kostenlos-Modus (Standard `true`) |
+| Backend | `FREE_MATRIX_TRAFFIC_ELEMENTS_PER_MONTH` | Monatsgrenze Matrixelemente mit Live-Verkehr (Standard 4 500) |
+| Backend | `FREE_ROUTES_TRAFFIC_PER_MONTH` | Monatsgrenze Routen mit Live-Verkehr (Standard 4 500) |
 | Backend | `USAGE_STORE` | `firestore` (Cloud Run) oder `memory` (lokal) |
 | Backend | `FREE_MATRIX_ELEMENTS_PER_MONTH` | Monatsgrenze Matrixelemente (Standard 9 000) |
 | Backend | `FREE_ROUTES_PER_MONTH` | Monatsgrenze Detailrouten (Standard 9 000) |
@@ -139,23 +142,25 @@ Bricht der Quell-Build mit einer Berechtigungsmeldung ab, benötigt das Standard
 
 ### 4.1 Kostenlos-Modus (Standard)
 
-Seit März 2025 gewährt die Google Maps Platform statt eines Monatsguthabens ein kostenfreies Kontingent **je SKU**: 10 000 Ereignisse für SKUs der Stufe *Essentials*, 5 000 für *Pro*, 1 000 für *Enterprise* ([Preisliste](https://developers.google.com/maps/billing-and-pricing/pricing)). Die Matrix wird **je Element** abgerechnet (Start- × Zielpunkte), Routen **je Anfrage**. Verkehrsabhängige Berechnungen (`TRAFFIC_AWARE`, `TRAFFIC_AWARE_OPTIMAL`) fallen unter *Pro*; *Essentials* erlaubt höchstens 10 Zwischenziele je Route ([Routes API Usage and Billing](https://developers.google.com/maps/documentation/routes/usage-and-billing)).
+Seit März 2025 gewährt die Google Maps Platform statt eines Monatsguthabens ein kostenfreies Kontingent **je SKU**: 10 000 Ereignisse für SKUs der Stufe *Essentials*, 5 000 für *Pro*, 1 000 für *Enterprise* ([Preisliste](https://developers.google.com/maps/billing-and-pricing/pricing)). Die Matrix wird **je Element** abgerechnet (Start- × Zielpunkte), Routen **je Anfrage**. Verkehrsabhängige Berechnungen (`TRAFFIC_AWARE`, `TRAFFIC_AWARE_OPTIMAL`) fallen unter *Pro* („Compute Route Matrix Pro“, „Compute Routes Pro“, [SKU-Details](https://developers.google.com/maps/billing-and-pricing/sku-details/routes)); *Essentials* erlaubt höchstens 10 Zwischenziele je Route ([Routes API Usage and Billing](https://developers.google.com/maps/documentation/routes/usage-and-billing)).
 
-Der Kostenlos-Modus nutzt deshalb ausschließlich *Essentials*:
+Da die Freikontingente je SKU gelten, nutzt der Kostenlos-Modus zwei getrennte Töpfe: zuerst **Live-Verkehr** über die *Pro*-SKUs, nach deren Verbrauch automatisch die **Reserve ohne Verkehrslage** über die *Essentials*-SKUs.
 
 | Funktion | Kostenlos-Modus | Verbrauch je Optimierung (n Stopps) |
 |---|---|---|
-| Distanzmatrix | ohne Verkehrslage (`TRAFFIC_UNAWARE`) | n² Elemente (12 Stopps: 144) |
-| Detailroute | **eine** Anfrage mit Zwischenzielen, ohne Alternativen | 1 Anfrage |
+| Distanzmatrix | Live-Verkehr (`TRAFFIC_AWARE`, Pro, Grenze 4 500/Monat); danach ohne Verkehr (Essentials, Grenze 9 000/Monat) | n² Elemente (6 Stopps: 36, 12 Stopps: 144) |
+| Detailroute | **eine** Anfrage mit Zwischenzielen, ohne Alternativen; Live-Verkehr (Pro, 4 500), danach Essentials (9 000) | 1 Anfrage |
 | Adressvorschläge | über das Backend (Places API New) | 1 je Eingabepause |
 | Karte | OpenStreetMap (Leaflet), kein Google-Kartenaufruf | 0 |
 | Stopps je Tour | höchstens 12 (Start, 10 Zwischenziele, Ziel) | – |
 
-**Monatszähler:** Vor jeder Google-Anfrage reserviert das Backend den Verbrauch in Firestore (`usage/<JJJJ-MM>`, Monat in der Abrechnungszeitzone America/Los_Angeles). Würde eine Grenze überschritten, unterbleibt die Anfrage (HTTP 429), und die Oberfläche meldet das ausgeschöpfte Kontingent. Die Grenzen liegen mit 9 000 unter den 10 000 freien Ereignissen. Die Oberfläche zeigt den Stand im Feld „Kostenlos-Modus“.
+**Monatszähler:** Vor jeder Google-Anfrage reserviert das Backend den Verbrauch in Firestore (`usage/<JJJJ-MM>`, Monat in der Abrechnungszeitzone America/Los_Angeles). Ist das Live-Verkehr-Kontingent ausgeschöpft, rechnet die App ohne Verkehrslage weiter und weist darauf hin; ist auch die Reserve ausgeschöpft, unterbleibt die Anfrage (HTTP 429). Die Grenzen liegen mit 4 500 bzw. 9 000 unter den 5 000 bzw. 10 000 freien Ereignissen. Die Oberfläche zeigt den Stand im Feld „Kostenlos-Modus“ und kennzeichnet jedes Ergebnis mit „Live-Verkehr“ oder „Ohne Verkehrslage“.
+
+**Größenordnung:** Mit Live-Verkehr reichen 4 500 Matrixelemente für etwa 125 Optimierungen mit 6 Stopps oder 31 mit 12 Stopps je Monat; die Reserve ohne Verkehr erlaubt danach weitere rund 250 bzw. 62.
 
 **Übrige Google-Cloud-Dienste:** Cloud Run (ohne dauerhaft laufende Instanz), Cloud Build, Secret Manager, Firestore, Pub/Sub und Cloud Run functions bleiben bei dieser Nutzung in ihren Freikontingenten. Container-Images werden auf die jeweils neueste Version begrenzt (Artifact Registry: 0,5 GB frei), Quellarchive nach einem Tag gelöscht.
 
-**Funktionsunterschiede zum erweiterten Modus (`COST_MODE=full`):** keine Live-Verkehrslage (Fahrzeiten aus typischen Verhältnissen), keine spritsparende oder alternative Route, OpenStreetMap statt Google-Karte, höchstens 12 statt 25 Stopps.
+**Funktionsunterschiede zum erweiterten Modus (`COST_MODE=full`):** Live-Verkehr nur im Rahmen des freien Kontingents, keine spritsparende oder alternative Route, OpenStreetMap statt Google-Karte, höchstens 12 statt 25 Stopps.
 
 ### 4.2 Notabschaltung (empfohlen, einmalig)
 
@@ -243,7 +248,7 @@ Aussagen mit **[zu verifizieren]** beruhen auf dem Kenntnisstand zur Google-Doku
 | A9 | Nicht auffindbare Adressen werden daran erkannt, dass der Stopp in der Matrix mit keinem anderen Stopp verbunden ist (HTTP 422). | Die Routes API meldet Geokodierungsfehler elementweise. |
 | A10 | Ratenbegrenzung und Tageskontingent werden im Arbeitsspeicher einer Backend-Instanz gezählt. | Nach Skalierung auf null beginnen sie neu; die Client-IP aus `X-Forwarded-For` ist fälschbar. Die kostenrelevante Grenze bilden daher die Monatszähler in Firestore (A11). |
 | A11 | Die Monatszähler bilden die Abrechnung der Google Maps Platform nach (Matrix: n² Elemente; Route: 1 Anfrage; Vorschlag: 1 Anfrage). | Zählung konservativ: auch fehlgeschlagene Anfragen werden gezählt. Die Einordnung von Adressvorschlägen ohne abschließenden Place-Details-Abruf als einzeln abgerechnete Anfragen ist an der aktuellen Preisliste zu prüfen. **[zu verifizieren]** |
-| A12 | Im Kostenlos-Modus beruhen Fahrzeiten auf `TRAFFIC_UNAWARE`. | Die zeitoptimale Reihenfolge berücksichtigt keine aktuelle Verkehrslage; für den Reihenfolgevergleich ist das unkritisch, absolute Fahrzeiten können abweichen. |
+| A12 | Live-Verkehr bezieht sich auf die Abfahrt zum Anfragezeitpunkt. | Die Verkehrslage zu späteren Ankunftszeiten an den Stopps wird nicht prognostiziert (kein zeitabhängiges TSP). Nach Ausschöpfung des Live-Kontingents beruhen Fahrzeiten auf `TRAFFIC_UNAWARE`; das Ergebnis ist entsprechend gekennzeichnet. |
 
 ## 8. Literatur und Quellen
 

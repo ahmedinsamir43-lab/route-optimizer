@@ -24,11 +24,17 @@ from .config import Settings
 
 BILLING_TZ = ZoneInfo("America/Los_Angeles")
 
-MATRIX = "matrix_elements"
-ROUTES = "routes"
+MATRIX_TRAFFIC = "matrix_traffic_elements"  # SKU Compute Route Matrix Pro
+ROUTES_TRAFFIC = "routes_traffic"  # SKU Compute Routes Pro
+MATRIX = "matrix_elements"  # SKU Compute Route Matrix Essentials
+ROUTES = "routes"  # SKU Compute Routes Essentials
 AUTOCOMPLETE = "autocomplete"
 
+KINDS = (MATRIX_TRAFFIC, ROUTES_TRAFFIC, MATRIX, ROUTES, AUTOCOMPLETE)
+
 LABELS = {
+    MATRIX_TRAFFIC: "Distanzmatrix mit Live-Verkehr",
+    ROUTES_TRAFFIC: "Detailrouten mit Live-Verkehr",
     MATRIX: "Distanzmatrix",
     ROUTES: "Detailrouten",
     AUTOCOMPLETE: "Adressvorschläge",
@@ -109,13 +115,23 @@ class UsageGuard:
 
     def limit(self, kind: str) -> int:
         return {
+            MATRIX_TRAFFIC: self.settings.matrix_traffic_elements_per_month,
+            ROUTES_TRAFFIC: self.settings.routes_traffic_per_month,
             MATRIX: self.settings.matrix_elements_per_month,
             ROUTES: self.settings.routes_per_month,
             AUTOCOMPLETE: self.settings.autocomplete_per_month,
         }[kind]
 
+    def _effective_limit(self, kind: str) -> int:
+        # Erweiterter Modus: nur zählen, nicht begrenzen (Kosten bewusst in Kauf genommen)
+        return self.limit(kind) if self.settings.free else 2**62
+
+    def try_reserve(self, kind: str, amount: int = 1) -> bool:
+        """Reserviert, falls die Monatsgrenze es zulässt; sonst False (ohne Ausnahme)."""
+        return self.store.reserve(current_month(), kind, amount, self._effective_limit(kind))
+
     def reserve(self, kind: str, amount: int = 1) -> None:
-        if not self.store.reserve(current_month(), kind, amount, self.limit(kind)):
+        if not self.try_reserve(kind, amount):
             raise HTTPException(
                 status_code=429,
                 detail=(
@@ -126,10 +142,7 @@ class UsageGuard:
 
     def overview(self) -> dict[str, dict[str, int]]:
         used = self.store.snapshot(current_month())
-        return {
-            kind: {"used": int(used.get(kind, 0)), "limit": self.limit(kind)}
-            for kind in (MATRIX, ROUTES, AUTOCOMPLETE)
-        }
+        return {kind: {"used": int(used.get(kind, 0)), "limit": self.limit(kind)} for kind in KINDS}
 
 
 _memory_store = MemoryUsageStore()

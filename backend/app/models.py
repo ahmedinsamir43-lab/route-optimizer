@@ -133,4 +133,7 @@ class OptimizeResponse(BaseModel):
     primary_route: RouteGeometry | None
     alternative_route: RouteGeometry | None
     google_maps_urls: list[str]
+    traffic_aware: bool = Field(
+        False, description="True, wenn Fahrzeiten die aktuelle Verkehrslage berücksichtigen"
+    )
     warnings: list[str] = Field(default_factory=list)

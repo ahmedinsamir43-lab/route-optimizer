@@ -274,11 +274,13 @@ class RoutesClient:
         ]
         return await asyncio.gather(*tasks, return_exceptions=True)
 
-    async def compute_route_essentials(self, ordered_stops: list[Stop]) -> LegRoute:
-        """Eine Detailroute über alle Stopps (SKU-Stufe Essentials).
+    async def compute_route_single(
+        self, ordered_stops: list[Stop], traffic_aware: bool = False
+    ) -> LegRoute:
+        """Eine Detailroute über alle Stopps, ohne Alternativrouten, max. 10 Zwischenziele.
 
-        Ohne Verkehrslage, ohne Alternativrouten und mit höchstens 10 Zwischenzielen,
-        damit die Anfrage als „Compute Routes Essentials“ abgerechnet wird.
+        traffic_aware=False: „Compute Routes Essentials“.
+        traffic_aware=True:  Live-Verkehr zur aktuellen Abfahrtszeit, „Compute Routes Pro“.
         """
         if len(ordered_stops) > 12:
             raise GoogleApiError("Kostenlos-Modus: höchstens 10 Zwischenziele je Route")
@@ -287,7 +289,7 @@ class RoutesClient:
             "destination": waypoint(ordered_stops[-1]),
             "intermediates": [waypoint(s) for s in ordered_stops[1:-1]],
             "travelMode": "DRIVE",
-            "routingPreference": "TRAFFIC_UNAWARE",
+            "routingPreference": "TRAFFIC_AWARE" if traffic_aware else "TRAFFIC_UNAWARE",
             "languageCode": self._language,
             "regionCode": self._region,
             "units": "METRIC",

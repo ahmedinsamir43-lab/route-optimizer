@@ -111,7 +111,18 @@ export function ResultCards({ result }: { result: OptimizeResponse }) {
           highlight={savingTone(s.total_cost_eur) === "good"}
         />
       </div>
-      <p className="text-xs text-fg-subtle">
+      <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-fg-subtle">
+        <span
+          className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 font-medium ${
+            result.traffic_aware ? "bg-good-soft text-good" : "bg-surface-2 text-fg-muted"
+          }`}
+        >
+          <span
+            aria-hidden
+            className={`h-1.5 w-1.5 rounded-full ${result.traffic_aware ? "bg-good" : "bg-fg-subtle"}`}
+          />
+          {result.traffic_aware ? "Live-Verkehr (Abfahrt jetzt)" : "Ohne Verkehrslage"}
+        </span>
         Vergleich auf Basis der Distanz- und Fahrzeitmatrix von Google zwischen eingegebener und
         optimierter Reihenfolge. Aufenthaltszeiten gesamt: {formatDuration(p.service_minutes)}.
       </p>

@@ -95,5 +95,6 @@ export interface OptimizeResponse {
   primary_route: RouteGeometry | null;
   alternative_route: RouteGeometry | null;
   google_maps_urls: string[];
+  traffic_aware: boolean;
   warnings: string[];
 }

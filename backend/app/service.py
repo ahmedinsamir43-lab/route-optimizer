@@ -24,7 +24,30 @@ from .models import (
     Stop,
 )
 from .optimizer import solve_open_tsp
-from .usage import MATRIX, ROUTES, UsageGuard
+from .usage import MATRIX, MATRIX_TRAFFIC, ROUTES, ROUTES_TRAFFIC, UsageGuard
+
+TRAFFIC_EXHAUSTED = (
+    "Das kostenfreie Monatskontingent für Live-Verkehr ist ausgeschöpft; "
+    "{what} wurde ohne aktuelle Verkehrslage berechnet."
+)
+
+
+def _reserve_with_traffic(
+    usage: UsageGuard,
+    settings: Settings,
+    traffic_kind: str,
+    plain_kind: str,
+    amount: int,
+) -> bool:
+    """Reserviert bevorzugt das Live-Verkehr-Kontingent, sonst die Reserve ohne Verkehr.
+
+    Rückgabe: True, wenn mit Live-Verkehr gerechnet werden darf. Ist auch die Reserve
+    ausgeschöpft, löst usage.reserve HTTP 429 aus.
+    """
+    if settings.live_traffic and usage.try_reserve(traffic_kind, amount):
+        return True
+    usage.reserve(plain_kind, amount)
+    return False
 
 
 class OptimizationError(ValueError):
@@ -125,7 +148,7 @@ def _assemble_geometry(
     return primary, alternative, locations, warnings
 
 
-def _essentials_geometry(leg: LegRoute, n: int) -> tuple[RouteGeometry, list[LatLng | None]]:
+def _single_route_geometry(leg: LegRoute, n: int) -> tuple[RouteGeometry, list[LatLng | None]]:
     primary = RouteGeometry(
         label="Optimierte Hauptroute",
         distance_km=leg.primary_distance_m / 1000,
@@ -157,8 +180,12 @@ async def optimize(
     )
 
     # 1) Distanz- und Fahrzeitmatrix (Geokodierung der Adressen erfolgt in der Routes API)
-    usage.reserve(MATRIX, n * n)  # Abrechnung je Element: Start- x Zielpunkte
-    matrix = await client.compute_matrix(stops, traffic_aware=not settings.free)
+    warnings: list[str] = []
+    # Abrechnung je Element: Start- x Zielpunkte
+    matrix_traffic = _reserve_with_traffic(usage, settings, MATRIX_TRAFFIC, MATRIX, n * n)
+    if settings.live_traffic and not matrix_traffic:
+        warnings.append(TRAFFIC_EXHAUSTED.format(what="Die Reihenfolge"))
+    matrix = await client.compute_matrix(stops, traffic_aware=matrix_traffic)
     unresolved = _unresolvable_stops(matrix)
     if unresolved:
         names = ", ".join(f"„{stops[k].address}“" for k in unresolved)
@@ -188,20 +215,22 @@ async def optimize(
     ordered = [stops[i] for i in order]
     alternative: RouteGeometry | None = None
     if settings.free:
-        # Eine Anfrage mit Zwischenzielen, ohne Verkehr und Alternativen (Essentials)
-        warnings: list[str] = []
-        usage.reserve(ROUTES, 1)
+        # Eine Anfrage mit Zwischenzielen, ohne Alternativen (Pro mit Verkehr / Essentials)
+        route_traffic = _reserve_with_traffic(usage, settings, ROUTES_TRAFFIC, ROUTES, 1)
+        if settings.live_traffic and not route_traffic and matrix_traffic:
+            warnings.append(TRAFFIC_EXHAUSTED.format(what="Die Kartenroute"))
         try:
-            leg = await client.compute_route_essentials(ordered)
-            primary, locations = _essentials_geometry(leg, n)
+            leg = await client.compute_route_single(ordered, traffic_aware=route_traffic)
+            primary, locations = _single_route_geometry(leg, n)
         except GoogleApiError as exc:
             primary, locations = None, [None] * n
             warnings.append(f"Detailroute für die Karte nicht verfügbar: {exc}")
     else:
         # Je Abschnitt eine Anfrage inkl. spritsparender bzw. alternativer Route
-        usage.reserve(ROUTES, n - 1)
+        usage.try_reserve(ROUTES_TRAFFIC, n - 1)
         leg_results = await client.compute_legs(ordered, request.emission_type.value)
-        primary, alternative, locations, warnings = _assemble_geometry(leg_results, ordered)
+        primary, alternative, locations, leg_warnings = _assemble_geometry(leg_results, ordered)
+        warnings.extend(leg_warnings)
 
     urls = build_maps_urls(ordered)
     if len(urls) > 1:
@@ -228,5 +257,6 @@ async def optimize(
         primary_route=primary,
         alternative_route=alternative,
         google_maps_urls=urls,
+        traffic_aware=matrix_traffic,
         warnings=warnings,
     )

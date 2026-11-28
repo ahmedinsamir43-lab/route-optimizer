@@ -10,12 +10,9 @@ export interface Health {
   api_key_configured: boolean;
   password_required: boolean;
   cost_mode: "free" | "full";
+  live_traffic: boolean;
   max_stops: number;
-  usage: {
-    matrix_elements: UsageCounter;
-    routes: UsageCounter;
-    autocomplete: UsageCounter;
-  } | null;
+  usage: Record<string, UsageCounter> | null;
 }
 
 export interface AddressSuggestion {

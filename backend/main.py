@@ -81,6 +81,7 @@ def health(
         "api_key_configured": bool(os.getenv("GOOGLE_MAPS_API_KEY")),
         "password_required": password_required(),
         "cost_mode": settings.cost_mode,
+        "live_traffic": settings.live_traffic,
         "max_stops": settings.max_stops,
         "usage": overview,
     }

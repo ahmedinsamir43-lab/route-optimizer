@@ -9,7 +9,10 @@
 # Optionale Variablen:
 #   COST_MODE         free (Standard): nur kostenfreie Google-Kontingente, Monatszähler in
 #                     Firestore, Karte über OpenStreetMap, kein Browserschlüssel.
-#                     full: Live-Verkehr, Alternativrouten, Google-Karte (kann Kosten erzeugen)
+#                     full: Alternativrouten, Google-Karte, 25 Stopps (kann Kosten erzeugen)
+#   LIVE_TRAFFIC      true (Standard): Live-Verkehr im Rahmen des freien Pro-Kontingents
+#   FREE_MATRIX_TRAFFIC_ELEMENTS_PER_MONTH, FREE_ROUTES_TRAFFIC_PER_MONTH
+#                     Monatsgrenzen mit Live-Verkehr (Standard je 4500, frei sind 5000)
 #   REGION            Standard europe-west3 (Frankfurt)
 #   MAPS_MAP_ID       Map-ID für Advanced Markers (nur COST_MODE=full)
 #   RATE_LIMIT_PER_MINUTE, DAILY_REQUEST_LIMIT  Schutz vor Missbrauch
@@ -23,6 +26,9 @@ BACKEND_SERVICE="${BACKEND_SERVICE:-route-optimizer-api}"
 FRONTEND_SERVICE="${FRONTEND_SERVICE:-route-optimizer}"
 MAPS_MAP_ID="${MAPS_MAP_ID:-}"
 COST_MODE="${COST_MODE:-free}"
+LIVE_TRAFFIC="${LIVE_TRAFFIC:-true}"
+FREE_MATRIX_TRAFFIC_ELEMENTS_PER_MONTH="${FREE_MATRIX_TRAFFIC_ELEMENTS_PER_MONTH:-4500}"
+FREE_ROUTES_TRAFFIC_PER_MONTH="${FREE_ROUTES_TRAFFIC_PER_MONTH:-4500}"
 RATE_LIMIT_PER_MINUTE="${RATE_LIMIT_PER_MINUTE:-10}"
 DAILY_REQUEST_LIMIT="${DAILY_REQUEST_LIMIT:-300}"
 FREE_MATRIX_ELEMENTS_PER_MONTH="${FREE_MATRIX_ELEMENTS_PER_MONTH:-9000}"
@@ -152,7 +158,7 @@ gcloud run deploy "$BACKEND_SERVICE" \
   --source backend --region "$REGION" --allow-unauthenticated \
   --min-instances 0 --max-instances 1 --memory 512Mi --cpu 1 --timeout 120 \
   --set-secrets "GOOGLE_MAPS_API_KEY=${SECRET_MAPS_KEY}:latest,APP_PASSWORD=${SECRET_PASSWORD}:latest" \
-  --set-env-vars "^;^COST_MODE=${COST_MODE};USAGE_STORE=firestore;RATE_LIMIT_PER_MINUTE=${RATE_LIMIT_PER_MINUTE};DAILY_REQUEST_LIMIT=${DAILY_REQUEST_LIMIT};FREE_MATRIX_ELEMENTS_PER_MONTH=${FREE_MATRIX_ELEMENTS_PER_MONTH};FREE_ROUTES_PER_MONTH=${FREE_ROUTES_PER_MONTH};FREE_AUTOCOMPLETE_PER_MONTH=${FREE_AUTOCOMPLETE_PER_MONTH}"
+  --set-env-vars "^;^COST_MODE=${COST_MODE};USAGE_STORE=firestore;RATE_LIMIT_PER_MINUTE=${RATE_LIMIT_PER_MINUTE};DAILY_REQUEST_LIMIT=${DAILY_REQUEST_LIMIT};FREE_MATRIX_ELEMENTS_PER_MONTH=${FREE_MATRIX_ELEMENTS_PER_MONTH};FREE_ROUTES_PER_MONTH=${FREE_ROUTES_PER_MONTH};FREE_AUTOCOMPLETE_PER_MONTH=${FREE_AUTOCOMPLETE_PER_MONTH};LIVE_TRAFFIC=${LIVE_TRAFFIC};FREE_MATRIX_TRAFFIC_ELEMENTS_PER_MONTH=${FREE_MATRIX_TRAFFIC_ELEMENTS_PER_MONTH};FREE_ROUTES_TRAFFIC_PER_MONTH=${FREE_ROUTES_TRAFFIC_PER_MONTH}"
 BACKEND_URL="$(gcloud run services describe "$BACKEND_SERVICE" --region "$REGION" --format='value(status.url)')"
 
 echo "==> Frontend bereitstellen ($FRONTEND_SERVICE)"
@@ -208,7 +214,7 @@ Fertig.
   Webapp:  ${FRONTEND_URL}
   Backend: ${BACKEND_URL}/api/health
 
-Kostenmodus: ${COST_MODE}
+Kostenmodus: ${COST_MODE}, Live-Verkehr: ${LIVE_TRAFFIC}
 Empfohlen (einmalig): automatische Notabschaltung bei Kosten einrichten:
   PROJECT_ID=${PROJECT_ID} ./deploy/kill-switch.sh
 MSG

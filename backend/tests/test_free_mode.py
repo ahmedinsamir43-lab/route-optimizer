@@ -15,7 +15,8 @@ def _free_mode(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("COST_MODE", "free")
 
 
-def test_free_mode_uses_only_essentials_requests(client_factory) -> None:
+def test_free_mode_uses_live_traffic_within_pro_quota(client_factory) -> None:
+    """Standard: Live-Verkehr (Pro-SKU), eine Matrix- und eine Routenanfrage."""
     client, calls = client_factory()
     response = client.post("/api/optimize", json=_payload())
     assert response.status_code == 200, response.text
@@ -26,9 +27,9 @@ def test_free_mode_uses_only_essentials_requests(client_factory) -> None:
     matrix_calls = [c for c in calls if c["url"] == MATRIX_URL]
     route_calls = [c for c in calls if c["url"] == ROUTES_URL]
     assert len(matrix_calls) == 1 and len(route_calls) == 1
-    assert matrix_calls[0]["body"]["routingPreference"] == "TRAFFIC_UNAWARE"
+    assert matrix_calls[0]["body"]["routingPreference"] == "TRAFFIC_AWARE"
     body = route_calls[0]["body"]
-    assert body["routingPreference"] == "TRAFFIC_UNAWARE"
+    assert body["routingPreference"] == "TRAFFIC_AWARE"
     assert len(body["intermediates"]) == 4
     for key in (
         "computeAlternativeRoutes",
@@ -41,6 +42,8 @@ def test_free_mode_uses_only_essentials_requests(client_factory) -> None:
     mask = route_calls[0]["headers"]["x-goog-fieldmask"]
     assert "fuelConsumption" not in mask and "routeLabels" not in mask
 
+    assert data["traffic_aware"] is True
+    assert data["warnings"] == []
     assert data["alternative_route"] is None
     assert data["primary_route"]["distance_km"] == pytest.approx(50.0)
     assert [s["location"] is not None for s in data["stops"]] == [True] * 6
@@ -58,10 +61,45 @@ def test_free_mode_limits_stops(client_factory) -> None:
     assert calls == []
 
 
+def test_traffic_quota_falls_back_to_essentials(client_factory, monkeypatch) -> None:
+    """Ist das Live-Verkehr-Kontingent verbraucht, wird ohne Verkehr weitergerechnet."""
+    monkeypatch.setenv("FREE_MATRIX_TRAFFIC_ELEMENTS_PER_MONTH", "40")  # 36 je Optimierung
+    client, calls = client_factory()
+    first = client.post("/api/optimize", json=_payload()).json()
+    assert first["traffic_aware"] is True
+    calls.clear()
+    second = client.post("/api/optimize", json=_payload())
+    assert second.status_code == 200
+    data = second.json()
+    assert data["traffic_aware"] is False
+    assert any("Live-Verkehr" in w for w in data["warnings"])
+    matrix_call = next(c for c in calls if c["url"] == MATRIX_URL)
+    assert matrix_call["body"]["routingPreference"] == "TRAFFIC_UNAWARE"
+    # Route hat noch eigenes Live-Kontingent
+    route_call = next(c for c in calls if c["url"] == ROUTES_URL)
+    assert route_call["body"]["routingPreference"] == "TRAFFIC_AWARE"
+    usage = client.get("/api/health").json()["usage"]
+    assert usage["matrix_traffic_elements"] == {"used": 36, "limit": 40}
+    assert usage["matrix_elements"]["used"] == 36
+    assert usage["routes_traffic"]["used"] == 2
+
+
+def test_live_traffic_can_be_disabled(client_factory, monkeypatch) -> None:
+    monkeypatch.setenv("LIVE_TRAFFIC", "false")
+    client, calls = client_factory()
+    data = client.post("/api/optimize", json=_payload()).json()
+    assert data["traffic_aware"] is False and data["warnings"] == []
+    prefs = {c["body"]["routingPreference"] for c in calls if c["url"] in (MATRIX_URL, ROUTES_URL)}
+    assert prefs == {"TRAFFIC_UNAWARE"}
+    assert client.get("/api/health").json()["live_traffic"] is False
+
+
 def test_monthly_matrix_budget_blocks_before_google_call(client_factory, monkeypatch) -> None:
-    # 6 Stopps = 36 Elemente; Grenze 40 -> erste Optimierung erlaubt, zweite gesperrt
+    # Beide Kontingente erschöpfbar: Live 40, Reserve 40 -> dritte Optimierung gesperrt
+    monkeypatch.setenv("FREE_MATRIX_TRAFFIC_ELEMENTS_PER_MONTH", "40")
     monkeypatch.setenv("FREE_MATRIX_ELEMENTS_PER_MONTH", "40")
     client, calls = client_factory()
+    assert client.post("/api/optimize", json=_payload()).status_code == 200
     assert client.post("/api/optimize", json=_payload()).status_code == 200
     calls.clear()
     blocked = client.post("/api/optimize", json=_payload())
@@ -72,8 +110,9 @@ def test_monthly_matrix_budget_blocks_before_google_call(client_factory, monkeyp
     health = client.get("/api/health").json()
     assert health["cost_mode"] == "free"
     assert health["max_stops"] == 12
+    assert health["usage"]["matrix_traffic_elements"] == {"used": 36, "limit": 40}
     assert health["usage"]["matrix_elements"] == {"used": 36, "limit": 40}
-    assert health["usage"]["routes"]["used"] == 1
+    assert health["usage"]["routes_traffic"]["used"] == 2
 
 
 def test_autocomplete_via_backend_is_counted(client_factory, monkeypatch) -> None:
@@ -125,7 +164,9 @@ def test_usage_guard_is_atomic_per_month() -> None:
 
 def test_settings_defaults(monkeypatch) -> None:
     s = load_settings()
-    assert s.free and s.max_stops == 12 and s.matrix_elements_per_month == 9000
+    assert s.free and s.live_traffic and s.max_stops == 12
+    assert s.matrix_elements_per_month == 9000 and s.matrix_traffic_elements_per_month == 4500
+    assert s.routes_traffic_per_month == 4500
     monkeypatch.setenv("MAX_STOPS", "30")
     assert load_settings().max_stops == 12  # im Kostenlos-Modus nie mehr als 12
     monkeypatch.setenv("COST_MODE", "full")
