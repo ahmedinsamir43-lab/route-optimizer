@@ -11,6 +11,8 @@
 #                     Firestore, Karte über OpenStreetMap, kein Browserschlüssel.
 #                     full: Alternativrouten, Google-Karte, 25 Stopps (kann Kosten erzeugen)
 #   LIVE_TRAFFIC      true (Standard): Live-Verkehr im Rahmen des freien Pro-Kontingents
+#   PASSWORD_PROTECTED  false (Standard): öffentlich ohne Passwort; true: Zugangspasswort
+#   DAILY_FRACTION    Anteil des Monatskontingents je Tag (Standard 0.05 = 1/20)
 #   FREE_MATRIX_TRAFFIC_ELEMENTS_PER_MONTH, FREE_ROUTES_TRAFFIC_PER_MONTH
 #                     Monatsgrenzen mit Live-Verkehr (Standard je 4500, frei sind 5000)
 #   REGION            Standard europe-west3 (Frankfurt)
@@ -26,6 +28,8 @@ BACKEND_SERVICE="${BACKEND_SERVICE:-route-optimizer-api}"
 FRONTEND_SERVICE="${FRONTEND_SERVICE:-route-optimizer}"
 MAPS_MAP_ID="${MAPS_MAP_ID:-}"
 COST_MODE="${COST_MODE:-free}"
+PASSWORD_PROTECTED="${PASSWORD_PROTECTED:-false}"
+DAILY_FRACTION="${DAILY_FRACTION:-0.05}"
 LIVE_TRAFFIC="${LIVE_TRAFFIC:-true}"
 FREE_MATRIX_TRAFFIC_ELEMENTS_PER_MONTH="${FREE_MATRIX_TRAFFIC_ELEMENTS_PER_MONTH:-4500}"
 FREE_ROUTES_TRAFFIC_PER_MONTH="${FREE_ROUTES_TRAFFIC_PER_MONTH:-4500}"
@@ -145,11 +149,17 @@ ask_password() {
 echo "==> Secrets (Secret Manager)"
 ensure_secret "$SECRET_MAPS_KEY" \
   "Google-Serverschlüssel (Routes API) – Enter = automatisch erzeugen" create_server_key
-if ! gcloud secrets describe "$SECRET_PASSWORD" >/dev/null 2>&1 && [ -z "${APP_PASSWORD:-}" ]; then
-  APP_PASSWORD="$(ask_password)" || exit 1
+SECRETS="GOOGLE_MAPS_API_KEY=${SECRET_MAPS_KEY}:latest"
+if [ "$PASSWORD_PROTECTED" = "true" ]; then
+  if ! gcloud secrets describe "$SECRET_PASSWORD" >/dev/null 2>&1 && [ -z "${APP_PASSWORD:-}" ]; then
+    APP_PASSWORD="$(ask_password)" || exit 1
+  fi
+  ensure_secret "$SECRET_PASSWORD" "Zugangspasswort" "" "${APP_PASSWORD:-}"
+  SECRETS="${SECRETS},APP_PASSWORD=${SECRET_PASSWORD}:latest"
+  echo "    Zugangspasswort aktiv."
+else
+  echo "==> Öffentlicher Zugang ohne Passwort (Schutz: Monats- und Tagesgrenzen)"
 fi
-ensure_secret "$SECRET_PASSWORD" "Zugangspasswort" "" "${APP_PASSWORD:-}"
-echo "    Zugangspasswort gespeichert."
 
 # Bereits vorhandener, automatisch erzeugter Serverschlüssel: Places API ergänzen
 if gcloud services api-keys describe "$SERVER_KEY_NAME" >/dev/null 2>&1; then
@@ -173,8 +183,8 @@ echo "==> Backend bereitstellen ($BACKEND_SERVICE)"
 gcloud run deploy "$BACKEND_SERVICE" \
   --source backend --region "$REGION" --allow-unauthenticated \
   --min-instances 0 --max-instances 1 --memory 512Mi --cpu 1 --timeout 120 \
-  --set-secrets "GOOGLE_MAPS_API_KEY=${SECRET_MAPS_KEY}:latest,APP_PASSWORD=${SECRET_PASSWORD}:latest" \
-  --set-env-vars "^;^COST_MODE=${COST_MODE};USAGE_STORE=firestore;RATE_LIMIT_PER_MINUTE=${RATE_LIMIT_PER_MINUTE};DAILY_REQUEST_LIMIT=${DAILY_REQUEST_LIMIT};FREE_MATRIX_ELEMENTS_PER_MONTH=${FREE_MATRIX_ELEMENTS_PER_MONTH};FREE_ROUTES_PER_MONTH=${FREE_ROUTES_PER_MONTH};FREE_AUTOCOMPLETE_PER_MONTH=${FREE_AUTOCOMPLETE_PER_MONTH};LIVE_TRAFFIC=${LIVE_TRAFFIC};FREE_MATRIX_TRAFFIC_ELEMENTS_PER_MONTH=${FREE_MATRIX_TRAFFIC_ELEMENTS_PER_MONTH};FREE_ROUTES_TRAFFIC_PER_MONTH=${FREE_ROUTES_TRAFFIC_PER_MONTH}"
+  --set-secrets "$SECRETS" \
+  --set-env-vars "^;^COST_MODE=${COST_MODE};USAGE_STORE=firestore;RATE_LIMIT_PER_MINUTE=${RATE_LIMIT_PER_MINUTE};DAILY_REQUEST_LIMIT=${DAILY_REQUEST_LIMIT};FREE_MATRIX_ELEMENTS_PER_MONTH=${FREE_MATRIX_ELEMENTS_PER_MONTH};FREE_ROUTES_PER_MONTH=${FREE_ROUTES_PER_MONTH};FREE_AUTOCOMPLETE_PER_MONTH=${FREE_AUTOCOMPLETE_PER_MONTH};LIVE_TRAFFIC=${LIVE_TRAFFIC};FREE_MATRIX_TRAFFIC_ELEMENTS_PER_MONTH=${FREE_MATRIX_TRAFFIC_ELEMENTS_PER_MONTH};FREE_ROUTES_TRAFFIC_PER_MONTH=${FREE_ROUTES_TRAFFIC_PER_MONTH};DAILY_FRACTION=${DAILY_FRACTION}"
 BACKEND_URL="$(gcloud run services describe "$BACKEND_SERVICE" --region "$REGION" --format='value(status.url)')"
 
 echo "==> Frontend bereitstellen ($FRONTEND_SERVICE)"
@@ -230,7 +240,7 @@ Fertig.
   Webapp:  ${FRONTEND_URL}
   Backend: ${BACKEND_URL}/api/health
 
-Kostenmodus: ${COST_MODE}, Live-Verkehr: ${LIVE_TRAFFIC}
+Kostenmodus: ${COST_MODE}, Live-Verkehr: ${LIVE_TRAFFIC}, Passwort: ${PASSWORD_PROTECTED}
 Die Monatszähler begrenzen die Google-Anfragen auf die Freikontingente.
 Optional: Notabschaltung (schaltet das Projekt bei Kosten ab, siehe README 4.2):
   PROJECT_ID=${PROJECT_ID} ./deploy/kill-switch.sh

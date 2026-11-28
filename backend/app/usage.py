@@ -1,17 +1,21 @@
-"""Monatszähler für kostenpflichtige Google-Anfragen (Schutz des Freikontingents).
+"""Monats- und Tageszähler für kostenpflichtige Google-Anfragen (Schutz des Freikontingents).
 
-Vor jeder Anfrage an Google wird der erwartete Verbrauch reserviert. Würde die
-Monatsgrenze überschritten, unterbleibt die Anfrage (HTTP 429). Der Monat folgt der
-Abrechnungszeitzone der Google Cloud (America/Los_Angeles).
+Vor jeder Anfrage an Google wird der erwartete Verbrauch reserviert, und zwar atomar
+gegen die Monatsgrenze und gegen die Tagesgrenze (Anteil DAILY_FRACTION des
+Monatskontingents). Die Tagesgrenze verhindert, dass ein einzelner Tag, etwa durch
+automatisierte Zugriffe auf die öffentliche Seite, das ganze Monatskontingent verbraucht.
+Würde eine Grenze überschritten, unterbleibt die Anfrage (HTTP 429). Monat und Tag folgen
+der Abrechnungszeitzone der Google Cloud (America/Los_Angeles).
 
 Speicher:
-  USAGE_STORE=firestore  Firestore-Dokument usage/<JJJJ-MM>; übersteht Neustarts und
-                         Skalierung auf null (Cloud Run). Liegt im Firestore-Freikontingent.
+  USAGE_STORE=firestore  Firestore-Dokumente usage/<JJJJ-MM> und usage/d-<JJJJ-MM-TT>;
+                         überstehen Neustarts und Skalierung auf null (Cloud Run).
   USAGE_STORE=memory     Arbeitsspeicher (lokale Entwicklung, Tests).
 """
 
 from __future__ import annotations
 
+import math
 import threading
 from dataclasses import dataclass
 from datetime import datetime
@@ -45,10 +49,21 @@ def current_month() -> str:
     return datetime.now(BILLING_TZ).strftime("%Y-%m")
 
 
-class UsageStore(Protocol):
-    def reserve(self, month: str, kind: str, amount: int, limit: int) -> bool: ...
+def current_day() -> str:
+    return "d-" + datetime.now(BILLING_TZ).strftime("%Y-%m-%d")
 
-    def snapshot(self, month: str) -> dict[str, int]: ...
+
+# Zeitraum (Dokumentschlüssel) und Grenze; alle Zeiträume werden gemeinsam geprüft
+Periods = list[tuple[str, int]]
+
+
+class UsageStore(Protocol):
+    def reserve(self, periods: Periods, kind: str, amount: int) -> str | None:
+        """Bucht in allen Zeiträumen oder in keinem. Rückgabe: None bei Erfolg,
+        sonst der Schlüssel des Zeitraums, dessen Grenze überschritten würde."""
+        ...
+
+    def snapshot(self, period: str) -> dict[str, int]: ...
 
 
 class MemoryUsageStore:
@@ -56,14 +71,15 @@ class MemoryUsageStore:
         self._data: dict[str, dict[str, int]] = {}
         self._lock = threading.Lock()
 
-    def reserve(self, month: str, kind: str, amount: int, limit: int) -> bool:
+    def reserve(self, periods: Periods, kind: str, amount: int) -> str | None:
         with self._lock:
-            counters = self._data.setdefault(month, {})
-            used = counters.get(kind, 0)
-            if used + amount > limit:
-                return False
-            counters[kind] = used + amount
-            return True
+            for key, limit in periods:
+                if self._data.get(key, {}).get(kind, 0) + amount > limit:
+                    return key
+            for key, _ in periods:
+                counters = self._data.setdefault(key, {})
+                counters[kind] = counters.get(kind, 0) + amount
+            return None
 
     def snapshot(self, month: str) -> dict[str, int]:
         with self._lock:
@@ -87,18 +103,24 @@ class FirestoreUsageStore:
     def _ref(self, month: str):
         return self._client.collection(self._collection).document(month)
 
-    def reserve(self, month: str, kind: str, amount: int, limit: int) -> bool:
-        ref = self._ref(month)
+    def reserve(self, periods: Periods, kind: str, amount: int) -> str | None:
+        refs = [(key, self._ref(key), limit) for key, limit in periods]
         firestore = self._firestore
 
         @firestore.transactional
-        def run(transaction) -> bool:
-            snapshot = ref.get(transaction=transaction)
-            used = int((snapshot.to_dict() or {}).get(kind, 0)) if snapshot.exists else 0
-            if used + amount > limit:
-                return False
-            transaction.set(ref, {kind: used + amount}, merge=True)
-            return True
+        def run(transaction) -> str | None:
+            # In Firestore-Transaktionen müssen alle Lesezugriffe vor den Schreibzugriffen liegen
+            used: list[int] = []
+            for _, ref, _ in refs:
+                snapshot = ref.get(transaction=transaction)
+                data = (snapshot.to_dict() or {}) if snapshot.exists else {}
+                used.append(int(data.get(kind, 0)))
+            for (key, _, limit), current in zip(refs, used, strict=True):
+                if current + amount > limit:
+                    return key
+            for (_, ref, _), current in zip(refs, used, strict=True):
+                transaction.set(ref, {kind: current + amount}, merge=True)
+            return None
 
         return run(self._client.transaction())
 
@@ -122,27 +144,57 @@ class UsageGuard:
             AUTOCOMPLETE: self.settings.autocomplete_per_month,
         }[kind]
 
-    def _effective_limit(self, kind: str) -> int:
-        # Erweiterter Modus: nur zählen, nicht begrenzen (Kosten bewusst in Kauf genommen)
-        return self.limit(kind) if self.settings.free else 2**62
+    def daily_limit(self, kind: str) -> int | None:
+        fraction = self.settings.daily_fraction
+        if fraction <= 0:
+            return None
+        return max(1, math.ceil(self.limit(kind) * fraction))
+
+    def _periods(self, kind: str) -> Periods:
+        if not self.settings.free:
+            # Erweiterter Modus: nur zählen, nicht begrenzen (Kosten bewusst in Kauf genommen)
+            return [(current_month(), 2**62)]
+        periods: Periods = [(current_month(), self.limit(kind))]
+        daily = self.daily_limit(kind)
+        if daily is not None:
+            periods.append((current_day(), daily))
+        return periods
+
+    def _try(self, kind: str, amount: int) -> str | None:
+        return self.store.reserve(self._periods(kind), kind, amount)
 
     def try_reserve(self, kind: str, amount: int = 1) -> bool:
-        """Reserviert, falls die Monatsgrenze es zulässt; sonst False (ohne Ausnahme)."""
-        return self.store.reserve(current_month(), kind, amount, self._effective_limit(kind))
+        """Reserviert, falls Monats- und Tagesgrenze es zulassen; sonst False."""
+        return self._try(kind, amount) is None
 
     def reserve(self, kind: str, amount: int = 1) -> None:
-        if not self.try_reserve(kind, amount):
-            raise HTTPException(
-                status_code=429,
-                detail=(
-                    f"Monatliches Freikontingent für {LABELS[kind]} ist ausgeschöpft. "
-                    "Neue Anfragen sind ab dem nächsten Monat wieder möglich."
-                ),
+        blocked = self._try(kind, amount)
+        if blocked is None:
+            return
+        if blocked.startswith("d-"):
+            detail = (
+                f"Das heutige Kontingent für {LABELS[kind]} ist ausgeschöpft. "
+                "Neue Anfragen sind ab morgen wieder möglich."
             )
+        else:
+            detail = (
+                f"Monatliches Freikontingent für {LABELS[kind]} ist ausgeschöpft. "
+                "Neue Anfragen sind ab dem nächsten Monat wieder möglich."
+            )
+        raise HTTPException(status_code=429, detail=detail)
 
     def overview(self) -> dict[str, dict[str, int]]:
-        used = self.store.snapshot(current_month())
-        return {kind: {"used": int(used.get(kind, 0)), "limit": self.limit(kind)} for kind in KINDS}
+        month = self.store.snapshot(current_month())
+        day = self.store.snapshot(current_day())
+        result: dict[str, dict[str, int]] = {}
+        for kind in KINDS:
+            entry = {"used": int(month.get(kind, 0)), "limit": self.limit(kind)}
+            daily = self.daily_limit(kind)
+            if daily is not None:
+                entry["today"] = int(day.get(kind, 0))
+                entry["today_limit"] = daily
+            result[kind] = entry
+        return result
 
 
 _memory_store = MemoryUsageStore()

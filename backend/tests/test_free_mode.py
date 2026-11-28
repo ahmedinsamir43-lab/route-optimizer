@@ -6,7 +6,7 @@ import pytest
 
 from app.config import load_settings
 from app.google_routes import AUTOCOMPLETE_URL, MATRIX_URL, ROUTES_URL
-from app.usage import MemoryUsageStore, UsageGuard, current_month
+from app.usage import MemoryUsageStore, UsageGuard, current_day, current_month
 from tests.test_api import ADDRESSES, _payload
 
 
@@ -151,15 +151,43 @@ def test_autocomplete_rejects_short_input(client_factory) -> None:
     assert calls == []
 
 
-def test_usage_guard_is_atomic_per_month() -> None:
+def test_usage_store_books_all_periods_or_none() -> None:
     store = MemoryUsageStore()
-    guard = UsageGuard(load_settings(), store)
-    month = current_month()
-    assert store.reserve(month, "routes", 5, 6)
-    assert not store.reserve(month, "routes", 2, 6)
-    assert store.reserve(month, "routes", 1, 6)
-    assert store.reserve("1999-01", "routes", 6, 6)  # anderer Monat, eigener Zähler
-    assert guard.overview()["routes"]["used"] == 6
+    month, day = current_month(), current_day()
+    assert store.reserve([(month, 10), (day, 6)], "routes", 5) is None
+    # Tagesgrenze würde überschritten: nichts wird gebucht, Tag wird gemeldet
+    assert store.reserve([(month, 10), (day, 6)], "routes", 2) == day
+    assert store.snapshot(month)["routes"] == 5 and store.snapshot(day)["routes"] == 5
+    assert store.reserve([(month, 10), (day, 6)], "routes", 1) is None
+    assert store.reserve([("1999-01", 6)], "routes", 6) is None  # eigener Zeitraum
+
+
+def test_daily_cap_limits_public_usage(client_factory, monkeypatch) -> None:
+    """Tagesgrenze: 5 % von 400 = 20 Elemente; Live-Verkehr greift daher erst gar nicht,
+    die Reserve (5 % von 800 = 40) trägt genau eine Optimierung mit 6 Stopps (36)."""
+    monkeypatch.setenv("DAILY_FRACTION", "0.05")
+    monkeypatch.setenv("FREE_MATRIX_TRAFFIC_ELEMENTS_PER_MONTH", "400")
+    monkeypatch.setenv("FREE_MATRIX_ELEMENTS_PER_MONTH", "800")
+    client, calls = client_factory()
+    first = client.post("/api/optimize", json=_payload())
+    assert first.status_code == 200
+    assert first.json()["traffic_aware"] is False  # Live-Tageskontingent (20) < 36
+    calls.clear()
+    blocked = client.post("/api/optimize", json=_payload())
+    assert blocked.status_code == 429
+    assert "heutige Kontingent" in blocked.json()["detail"]
+    assert calls == []
+    usage = client.get("/api/health").json()["usage"]
+    assert usage["matrix_elements"]["today"] == 36
+    assert usage["matrix_elements"]["today_limit"] == 40
+    assert usage["matrix_traffic_elements"]["today_limit"] == 20
+
+
+def test_daily_cap_default_fraction(monkeypatch) -> None:
+    monkeypatch.delenv("DAILY_FRACTION")
+    guard = UsageGuard(load_settings(), MemoryUsageStore())
+    assert guard.daily_limit("matrix_traffic_elements") == 225  # 5 % von 4 500
+    assert guard.daily_limit("autocomplete") == 450
 
 
 def test_settings_defaults(monkeypatch) -> None:

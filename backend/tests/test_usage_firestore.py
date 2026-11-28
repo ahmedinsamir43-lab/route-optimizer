@@ -68,10 +68,14 @@ def test_firestore_store_reserves_and_reports(fake_firestore) -> None:
     from app.usage import FirestoreUsageStore
 
     store = FirestoreUsageStore()
-    assert store.snapshot("2026-11") == {}
-    assert store.reserve("2026-11", "matrix_elements", 36, 100)
-    assert store.reserve("2026-11", "matrix_elements", 36, 100)
-    assert not store.reserve("2026-11", "matrix_elements", 36, 100)  # 108 > 100
-    assert store.reserve("2026-11", "routes", 1, 100)
-    assert store.snapshot("2026-11") == {"matrix_elements": 72, "routes": 1}
-    assert fake_firestore["usage/2026-11"] == {"matrix_elements": 72, "routes": 1}
+    month, day = "2026-11", "d-2026-11-28"
+    periods = [(month, 100), (day, 80)]
+    assert store.snapshot(month) == {}
+    assert store.reserve(periods, "matrix_elements", 36) is None
+    assert store.reserve(periods, "matrix_elements", 36) is None
+    # 108 > 100 (Monat) und 108 > 80 (Tag): gemeldet wird der erste verletzte Zeitraum
+    assert store.reserve(periods, "matrix_elements", 36) == month
+    assert store.reserve([(month, 200), (day, 80)], "matrix_elements", 36) == day
+    assert store.reserve(periods, "routes", 1) is None
+    assert store.snapshot(month) == {"matrix_elements": 72, "routes": 1}
+    assert fake_firestore[f"usage/{day}"] == {"matrix_elements": 72, "routes": 1}

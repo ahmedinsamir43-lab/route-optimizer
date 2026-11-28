@@ -82,6 +82,7 @@ def health(
         "password_required": password_required(),
         "cost_mode": settings.cost_mode,
         "live_traffic": settings.live_traffic,
+        "daily_fraction": settings.daily_fraction,
         "max_stops": settings.max_stops,
         "usage": overview,
     }

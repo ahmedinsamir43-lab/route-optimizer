@@ -13,6 +13,13 @@ def _int(name: str, default: int) -> int:
         return default
 
 
+def _fraction(name: str, default: float) -> float:
+    try:
+        return min(1.0, max(0.0, float(os.getenv(name, str(default)))))
+    except ValueError:
+        return default
+
+
 @dataclass(frozen=True)
 class Settings:
     """Kostenmodus und Monatsgrenzen.
@@ -38,6 +45,7 @@ class Settings:
     matrix_traffic_elements_per_month: int
     routes_traffic_per_month: int
     autocomplete_per_month: int
+    daily_fraction: float
     usage_store: str
 
     @property
@@ -59,5 +67,7 @@ def load_settings() -> Settings:
         matrix_traffic_elements_per_month=_int("FREE_MATRIX_TRAFFIC_ELEMENTS_PER_MONTH", 4500),
         routes_traffic_per_month=_int("FREE_ROUTES_TRAFFIC_PER_MONTH", 4500),
         autocomplete_per_month=_int("FREE_AUTOCOMPLETE_PER_MONTH", 9000),
+        # Höchstens dieser Anteil des Monatskontingents je Tag (0 = keine Tagesgrenze)
+        daily_fraction=_fraction("DAILY_FRACTION", 0.05),
         usage_store=os.getenv("USAGE_STORE", "memory").strip().lower(),
     )

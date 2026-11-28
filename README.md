@@ -98,7 +98,7 @@ PROJECT_ID=<ihre-projekt-id> ./deploy/cloudrun.sh
 Das Skript
 
 1. aktiviert die benötigten APIs,
-2. fragt Serverschlüssel (Enter = automatisch erzeugen, beschränkt auf Routes API und Places API) und Zugangspasswort ab und legt beide im **Secret Manager** ab,
+2. fragt den Serverschlüssel ab (Enter = automatisch erzeugen, beschränkt auf Routes API und Places API) und legt ihn im **Secret Manager** ab; mit `PASSWORD_PROTECTED=true` zusätzlich ein Zugangspasswort (Standard: öffentlich ohne Passwort),
 3. legt die Firestore-Datenbank für die Monatszähler an,
 4. baut und startet Backend (`route-optimizer-api`) und Frontend (`route-optimizer`) in `europe-west3`, je höchstens eine Instanz, ohne dauerhaft laufende Instanz,
 5. setzt Bereinigungsregeln für Container-Images und Quellarchive,
@@ -106,7 +106,7 @@ Das Skript
 
 Standard ist der **Kostenlos-Modus** (Abschnitt 4). Den erweiterten Modus mit Live-Verkehr, Alternativrouten und Google-Karte aktiviert `COST_MODE=full PROJECT_ID=… ./deploy/cloudrun.sh`; er kann Kosten verursachen.
 
-Aktualisierungen nach Codeänderungen: Skript erneut ausführen; vorhandene Secrets und Schlüssel werden wiederverwendet. Passwort ändern:
+Aktualisierungen nach Codeänderungen: Skript erneut ausführen; vorhandene Secrets und Schlüssel werden wiederverwendet. Passwort ändern (nur mit `PASSWORD_PROTECTED=true`):
 
 ```bash
 printf '%s' 'neues-passwort' | gcloud secrets versions add route-optimizer-app-password --data-file=-
@@ -123,7 +123,8 @@ Bricht der Quell-Build mit einer Berechtigungsmeldung ab, benötigt das Standard
 | Dienst | Variable | Bedeutung |
 |---|---|---|
 | Backend | `GOOGLE_MAPS_API_KEY` (Secret) | Serverschlüssel Routes API und Places API |
-| Backend | `APP_PASSWORD` (Secret) | Zugangspasswort; leer = offen |
+| Backend | `APP_PASSWORD` (Secret) | Zugangspasswort; nur mit `PASSWORD_PROTECTED=true`, sonst offen |
+| Backend | `DAILY_FRACTION` | Anteil des Monatskontingents je Tag (Standard 0,05 = 1/20; 0 = aus) |
 | Backend | `COST_MODE` | `free` (Standard) oder `full` |
 | Backend | `LIVE_TRAFFIC` | Live-Verkehr im Kostenlos-Modus (Standard `true`) |
 | Backend | `FREE_MATRIX_TRAFFIC_ELEMENTS_PER_MONTH` | Monatsgrenze Matrixelemente mit Live-Verkehr (Standard 4 500) |
@@ -154,7 +155,7 @@ Da die Freikontingente je SKU gelten, nutzt der Kostenlos-Modus zwei getrennte T
 | Karte | OpenStreetMap (Leaflet), kein Google-Kartenaufruf | 0 |
 | Stopps je Tour | höchstens 12 (Start, 10 Zwischenziele, Ziel) | – |
 
-**Monatszähler:** Vor jeder Google-Anfrage reserviert das Backend den Verbrauch in Firestore (`usage/<JJJJ-MM>`, Monat in der Abrechnungszeitzone America/Los_Angeles). Ist das Live-Verkehr-Kontingent ausgeschöpft, rechnet die App ohne Verkehrslage weiter und weist darauf hin; ist auch die Reserve ausgeschöpft, unterbleibt die Anfrage (HTTP 429). Die Grenzen liegen mit 4 500 bzw. 9 000 unter den 5 000 bzw. 10 000 freien Ereignissen. Die Oberfläche zeigt den Stand im Feld „Kostenlos-Modus“ und kennzeichnet jedes Ergebnis mit „Live-Verkehr“ oder „Ohne Verkehrslage“.
+**Monats- und Tageszähler:** Vor jeder Google-Anfrage reserviert das Backend den Verbrauch in Firestore, atomar für den Monat (`usage/<JJJJ-MM>`) und den Tag (`usage/d-<JJJJ-MM-TT>`), jeweils in der Abrechnungszeitzone America/Los_Angeles. Je Tag ist höchstens `DAILY_FRACTION` (Standard 1/20) des Monatskontingents nutzbar; so kann die öffentlich zugängliche Seite nicht an einem Tag, etwa durch automatisierte Zugriffe, das ganze Monatskontingent verbrauchen. Ist das Live-Verkehr-Kontingent ausgeschöpft, rechnet die App ohne Verkehrslage weiter und weist darauf hin; ist auch die Reserve ausgeschöpft, unterbleibt die Anfrage (HTTP 429). Die Grenzen liegen mit 4 500 bzw. 9 000 unter den 5 000 bzw. 10 000 freien Ereignissen. Die Oberfläche zeigt den Stand im Feld „Kostenlos-Modus“ und kennzeichnet jedes Ergebnis mit „Live-Verkehr“ oder „Ohne Verkehrslage“.
 
 **Größenordnung:** Mit Live-Verkehr reichen 4 500 Matrixelemente für etwa 125 Optimierungen mit 6 Stopps oder 31 mit 12 Stopps je Monat; die Reserve ohne Verkehr erlaubt danach weitere rund 250 bzw. 62.
 
@@ -184,9 +185,11 @@ gcloud billing projects link <projekt-id> --billing-account=<konto-id>
 gcloud billing budgets create --billing-account=<konto-id> --display-name="Route Optimizer Warnung" --budget-amount=1EUR --filter-projects=projects/<projekt-id> --threshold-rule=percent=0.01 --threshold-rule=percent=1.0
 ```
 
-### 4.3 Zugangsschutz
+### 4.3 Zugang
 
-- **Zugangspasswort:** `/api/optimize` und `/api/places/autocomplete` verlangen den Header `X-App-Password`. Die Prüfung über `/api/auth/check` belastet die Kontingente nicht und ist gegen Durchprobieren begrenzt (10 Versuche je Minute und IP). Das Passwort wird nur für die Dauer der Browsersitzung gespeichert.
+Standardmäßig ist die Webapp **öffentlich ohne Passwort** nutzbar, etwa für Recruiter. Kosten verhindern die Monats- und Tagesgrenzen; im ungünstigsten Fall ist das Kontingent eines Tages vorzeitig verbraucht, dann rechnet die App ohne Verkehrslage weiter bzw. sperrt bis zum nächsten Tag.
+
+- **Optionales Zugangspasswort** (`PASSWORD_PROTECTED=true PROJECT_ID=… ./deploy/cloudrun.sh`): `/api/optimize` und `/api/places/autocomplete` verlangen dann den Header `X-App-Password`. Die Prüfung über `/api/auth/check` belastet die Kontingente nicht und ist gegen Durchprobieren begrenzt (10 Versuche je Minute und IP). Das Passwort wird nur für die Dauer der Browsersitzung gespeichert.
 - **Ratenbegrenzung:** höchstens `RATE_LIMIT_PER_MINUTE` Optimierungen und 60 Adressvorschläge je Client-IP und Minute.
 - **Schlüssel:** Im Kostenlos-Modus gibt es keinen Browserschlüssel; der Serverschlüssel liegt im Secret Manager, ist auf Routes API und Places API beschränkt und verlässt das Backend nicht.
 

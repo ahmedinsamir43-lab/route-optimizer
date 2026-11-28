@@ -21,6 +21,7 @@ def _reset_security(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     monkeypatch.setenv("COST_MODE", "full")
     monkeypatch.setenv("USAGE_STORE", "memory")
+    monkeypatch.setenv("DAILY_FRACTION", "0")  # Tagesgrenze nur in eigenen Tests
     for name in (
         "MAX_STOPS",
         "FREE_MATRIX_ELEMENTS_PER_MONTH",

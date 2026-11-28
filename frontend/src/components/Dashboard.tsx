@@ -113,6 +113,13 @@ function UsagePanel({ health }: { health: Health }) {
             ? "Nur kostenfreie Google-Kontingente. Live-Verkehr, solange sein Monatskontingent reicht; danach Reserve ohne Verkehr. Ist auch die Reserve verbraucht, sperrt die App bis zum Monatswechsel."
             : "Nur kostenfreie Google-Kontingente; bei Erreichen der Monatsgrenze sperrt die App bis zum Monatswechsel."
           : "Erweiterter Modus mit Live-Verkehr und Alternativrouten; kann Kosten verursachen."}
+        {health.cost_mode === "free" && health.daily_fraction > 0 && (
+          <>
+            {" "}
+            Pro Tag ist höchstens {Math.round(health.daily_fraction * 100)} % des Monatskontingents
+            nutzbar.
+          </>
+        )}
       </p>
       <ul className="flex flex-col gap-2.5">
         {Object.entries(health.usage).map(([key, c]) => {
@@ -138,6 +145,11 @@ function UsagePanel({ health }: { health: Health }) {
                   style={{ width: `${share * 100}%` }}
                 />
               </div>
+              {c.today_limit != null && (
+                <p className="mt-0.5 text-right text-[10px] text-fg-subtle tabular-nums">
+                  heute: {formatInt(c.today ?? 0)} / {formatInt(c.today_limit)}
+                </p>
+              )}
             </li>
           );
         })}

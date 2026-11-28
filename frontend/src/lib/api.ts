@@ -3,6 +3,8 @@ import type { OptimizeRequest, OptimizeResponse } from "./types";
 export interface UsageCounter {
   used: number;
   limit: number;
+  today?: number;
+  today_limit?: number;
 }
 
 export interface Health {
@@ -11,6 +13,7 @@ export interface Health {
   password_required: boolean;
   cost_mode: "free" | "full";
   live_traffic: boolean;
+  daily_fraction: number;
   max_stops: number;
   usage: Record<string, UsageCounter> | null;
 }
