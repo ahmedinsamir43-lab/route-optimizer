@@ -48,30 +48,70 @@ create_server_key() {
   gcloud services api-keys get-key-string "$name" --format='value(keyString)'
 }
 
-# ensure_secret NAME PROMPT [GENERATOR]: legt das Secret an, falls es fehlt. Bleibt die
-# Eingabe leer und ist ein GENERATOR angegeben, wird der Wert automatisch erzeugt.
+# Liest einen geheimen Wert verdeckt von der Tastatur (Abbruch mit Meldung statt stumm).
+read_secret() {
+  local prompt="$1" value=""
+  if ! IFS= read -rsp "$prompt: " value; then
+    echo
+    echo "Eingabe nicht gelesen (z. B. Strg+D). Bitte Skript erneut starten." >&2
+    exit 1
+  fi
+  echo >&2
+  printf '%s' "$value"
+}
+
+# ensure_secret NAME PROMPT [GENERATOR] [VORGABE]: legt das Secret an, falls es fehlt.
+# Bleibt die Eingabe leer und ist ein GENERATOR angegeben, wird der Wert erzeugt.
 ensure_secret() {
-  local name="$1" prompt="$2" generator="${3:-}" value
+  local name="$1" prompt="$2" generator="${3:-}" preset="${4:-}" value
   if gcloud secrets describe "$name" >/dev/null 2>&1; then
     echo "==> Secret $name vorhanden"
   else
-    read -rsp "$prompt: " value
-    echo
+    value="$preset"
+    if [ -z "$value" ]; then
+      value="$(read_secret "$prompt")" || exit 1
+    fi
     if [ -z "$value" ] && [ -n "$generator" ]; then
       echo "    erzeuge automatisch ..."
-      value="$($generator)"
+      value="$($generator)" || { echo "Automatische Erzeugung fehlgeschlagen." >&2; exit 1; }
     fi
-    [ -n "$value" ] || { echo "Leerer Wert, Abbruch." >&2; exit 1; }
+    if [ -z "$value" ]; then
+      echo "Leerer Wert für $name, Abbruch. Bitte Skript erneut starten." >&2
+      exit 1
+    fi
     printf '%s' "$value" | gcloud secrets create "$name" --replication-policy=automatic --data-file=-
   fi
   gcloud secrets add-iam-policy-binding "$name" \
     --member="serviceAccount:${RUNTIME_SA}" --role=roles/secretmanager.secretAccessor >/dev/null
 }
 
+# Zugangspasswort zweimal abfragen, damit sich kein Tippfehler einschleicht.
+# Alternativ vorab setzen: APP_PASSWORD='...' PROJECT_ID=... ./deploy/cloudrun.sh
+ask_password() {
+  local first second
+  while true; do
+    first="$(read_secret "Zugangspasswort für die Webapp festlegen (Eingabe unsichtbar)")" || exit 1
+    if [ -z "$first" ]; then
+      echo "Das Passwort darf nicht leer sein." >&2
+      continue
+    fi
+    second="$(read_secret "Passwort wiederholen")" || exit 1
+    if [ "$first" = "$second" ]; then
+      printf '%s' "$first"
+      return
+    fi
+    echo "Die Eingaben stimmen nicht überein, bitte erneut." >&2
+  done
+}
+
 echo "==> Secrets (Secret Manager)"
 ensure_secret "$SECRET_MAPS_KEY" \
   "Google-Serverschlüssel (Routes API) – Enter = automatisch erzeugen" create_server_key
-ensure_secret "$SECRET_PASSWORD" "Zugangspasswort für die Webapp festlegen"
+if ! gcloud secrets describe "$SECRET_PASSWORD" >/dev/null 2>&1 && [ -z "${APP_PASSWORD:-}" ]; then
+  APP_PASSWORD="$(ask_password)" || exit 1
+fi
+ensure_secret "$SECRET_PASSWORD" "Zugangspasswort" "" "${APP_PASSWORD:-}"
+echo "    Zugangspasswort gespeichert."
 
 echo "==> Backend bereitstellen ($BACKEND_SERVICE)"
 # --max-instances 1: Ratenbegrenzung und Tageskontingent liegen im Speicher einer Instanz
