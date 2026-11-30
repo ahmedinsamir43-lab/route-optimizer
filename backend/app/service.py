@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timedelta
 
 from .config import Settings
 from .costs import (
     CostParameters,
     TravelMatrix,
-    arc_cost_matrix,
     compute_savings,
-    summarize_route,
     unreachable_legs,
 )
 from .google_routes import GoogleApiError, LegRoute, RoutesClient
@@ -23,7 +22,8 @@ from .models import (
     RouteGeometry,
     Stop,
 )
-from .optimizer import solve_open_tsp
+from .planning import plan_route
+from .timeplan import LOCAL_TZ, SpeedProfile, TimeConfig, Window, window_seconds
 from .usage import MATRIX, MATRIX_TRAFFIC, ROUTES, ROUTES_TRAFFIC, UsageGuard
 
 TRAFFIC_EXHAUSTED = (
@@ -159,6 +159,47 @@ def _single_route_geometry(leg: LegRoute, n: int) -> tuple[RouteGeometry, list[L
     return primary, locations
 
 
+MAX_PLANNING_DAYS = 14
+
+
+def resolve_start(requested: datetime | None, now: datetime | None = None) -> datetime:
+    """Geplante Abfahrt als zeitzonenbehafteter Zeitpunkt (Europe/Berlin); leer = jetzt."""
+    now = now or datetime.now(LOCAL_TZ)
+    if requested is None:
+        return now.replace(microsecond=0)
+    start = requested if requested.tzinfo else requested.replace(tzinfo=LOCAL_TZ)
+    if start < now - timedelta(minutes=15):
+        raise OptimizationError("Die Startzeit liegt in der Vergangenheit.")
+    if start > now + timedelta(days=MAX_PLANNING_DAYS):
+        raise OptimizationError(
+            f"Die Startzeit darf höchstens {MAX_PLANNING_DAYS} Tage voraus liegen."
+        )
+    return start
+
+
+def build_time_config(
+    request: OptimizeRequest, start: datetime, base_departure: datetime, traffic_aware: bool
+) -> TimeConfig:
+    windows = [
+        Window(
+            window_seconds(start, s.time_window_start),
+            window_seconds(start, s.time_window_end),
+            s.time_window_start,
+            s.time_window_end,
+        )
+        for s in request.stops
+    ]
+    return TimeConfig(
+        start=start,
+        windows=windows,
+        breaks_enabled=request.breaks_enabled,
+        max_shift_s=round(request.max_shift_hours * 3600) if request.max_shift_hours else None,
+        profile=SpeedProfile() if request.time_profile_enabled else None,
+        base_departure=base_departure,
+        base_traffic_aware=traffic_aware,
+    )
+
+
 async def optimize(
     request: OptimizeRequest,
     client: RoutesClient,
@@ -172,7 +213,10 @@ async def optimize(
             f"Höchstens {settings.max_stops} Stopps je Tour"
             + (" im Kostenlos-Modus." if settings.free else ".")
         )
-    service = [s.service_time_minutes for s in stops]
+    start = resolve_start(request.start_time)
+    now = datetime.now(LOCAL_TZ)
+    # Verkehrsprognose für eine spätere Abfahrt; sonst gilt die aktuelle Verkehrslage
+    departure = start if start > now + timedelta(minutes=2) else None
     params = CostParameters(
         fuel_consumption_l_per_100km=request.fuel_consumption_l_per_100km,
         fuel_price_eur_per_l=request.fuel_price_eur_per_l,
@@ -185,7 +229,9 @@ async def optimize(
     matrix_traffic = _reserve_with_traffic(usage, settings, MATRIX_TRAFFIC, MATRIX, n * n)
     if settings.live_traffic and not matrix_traffic:
         warnings.append(TRAFFIC_EXHAUSTED.format(what="Die Reihenfolge"))
-    matrix = await client.compute_matrix(stops, traffic_aware=matrix_traffic)
+    matrix = await client.compute_matrix(
+        stops, traffic_aware=matrix_traffic, departure_time=departure
+    )
     unresolved = _unresolvable_stops(matrix)
     if unresolved:
         names = ", ".join(f"„{stops[k].address}“" for k in unresolved)
@@ -198,17 +244,21 @@ async def optimize(
         raise OptimizationError(
             "Keine Straßenverbindung in der Originalreihenfolge: " + _describe(stops, blocked)
         )
-    original = summarize_route(original_order, matrix, service, params)
 
-    # 3) Optimierung (rechenintensiv, daher außerhalb der Ereignisschleife)
-    costs = arc_cost_matrix(matrix, service, params, request.mode)
-    order = await asyncio.to_thread(solve_open_tsp, costs)
+    # 3) Optimierung mit Zeitfenstern, Pausen, Schichtgrenze und zeitabhängigen Fahrzeiten
+    #    (rechenintensiv, daher außerhalb der Ereignisschleife)
+    config = build_time_config(request, start, departure or now, matrix_traffic)
+    original_plan, optimized_plan = await asyncio.to_thread(
+        plan_route, matrix, stops, params, request.mode, config
+    )
+    order = optimized_plan.order
     blocked = unreachable_legs(order, matrix)
     if blocked:
         raise OptimizationError(
             "Keine befahrbare Reihenfolge gefunden: " + _describe(stops, blocked)
         )
-    optimized = summarize_route(order, matrix, service, params)
+    original, optimized = original_plan.summary, optimized_plan.summary
+    warnings.extend(optimized_plan.notes)
     savings = compute_savings(original, optimized)
 
     # 4) Detailroute(n) für die optimierte Reihenfolge
@@ -220,7 +270,9 @@ async def optimize(
         if settings.live_traffic and not route_traffic and matrix_traffic:
             warnings.append(TRAFFIC_EXHAUSTED.format(what="Die Kartenroute"))
         try:
-            leg = await client.compute_route_single(ordered, traffic_aware=route_traffic)
+            leg = await client.compute_route_single(
+                ordered, traffic_aware=route_traffic, departure_time=departure
+            )
             primary, locations = _single_route_geometry(leg, n)
         except GoogleApiError as exc:
             primary, locations = None, [None] * n
@@ -258,5 +310,8 @@ async def optimize(
         alternative_route=alternative,
         google_maps_urls=urls,
         traffic_aware=matrix_traffic,
+        traffic_forecast=matrix_traffic and departure is not None,
+        time_dependent=config.profile is not None,
+        start_time=start,
         warnings=warnings,
     )

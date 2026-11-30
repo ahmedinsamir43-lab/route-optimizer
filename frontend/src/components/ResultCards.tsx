@@ -1,6 +1,8 @@
 "use client";
 
 import {
+  formatClock,
+  formatDayClock,
   formatDuration,
   formatEuro,
   formatKm,
@@ -59,6 +61,7 @@ function SavingCard({
 
 export function ResultCards({ result }: { result: OptimizeResponse }) {
   const { original: o, optimized: p, savings: s } = result;
+  const plan = p.timeplan;
   const abs = Math.abs;
   return (
     <section aria-label="Ergebnis" className="flex flex-col gap-3">
@@ -121,8 +124,45 @@ export function ResultCards({ result }: { result: OptimizeResponse }) {
             aria-hidden
             className={`h-1.5 w-1.5 rounded-full ${result.traffic_aware ? "bg-good" : "bg-fg-subtle"}`}
           />
-          {result.traffic_aware ? "Live-Verkehr (Abfahrt jetzt)" : "Ohne Verkehrslage"}
+          {result.traffic_aware
+            ? result.traffic_forecast
+              ? "Verkehrsprognose zur Abfahrt"
+              : "Live-Verkehr (Abfahrt jetzt)"
+            : "Ohne Verkehrslage"}
         </span>
+        {result.time_dependent && (
+          <span className="rounded-full bg-surface-2 px-2 py-0.5 font-medium text-fg-muted">
+            Tageszeitabhängige Fahrzeiten
+          </span>
+        )}
+        {plan && (
+          <>
+            <span className="rounded-full bg-surface-2 px-2 py-0.5 font-medium text-fg-muted tabular-nums">
+              {formatDayClock(plan.start)} – {formatClock(plan.end)}
+            </span>
+            {plan.breaks.length > 0 && (
+              <span className="rounded-full bg-surface-2 px-2 py-0.5 font-medium text-fg-muted">
+                {plan.breaks.length} × Pause ({formatDuration(plan.break_minutes)})
+              </span>
+            )}
+            {plan.waiting_minutes > 0 && (
+              <span className="rounded-full bg-surface-2 px-2 py-0.5 font-medium text-fg-muted">
+                Wartezeit {formatDuration(plan.waiting_minutes)}
+              </span>
+            )}
+            {plan.window_violations > 0 ? (
+              <span className="rounded-full bg-bad-soft px-2 py-0.5 font-medium text-bad">
+                {plan.window_violations} Zeitfenster verletzt
+              </span>
+            ) : (
+              plan.stops.some((st) => st.window_start || st.window_end) && (
+                <span className="rounded-full bg-good-soft px-2 py-0.5 font-medium text-good">
+                  Alle Zeitfenster eingehalten
+                </span>
+              )
+            )}
+          </>
+        )}
         Vergleich auf Basis der Distanz- und Fahrzeitmatrix von Google zwischen eingegebener und
         optimierter Reihenfolge. Aufenthaltszeiten gesamt: {formatDuration(p.service_minutes)}.
       </p>

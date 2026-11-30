@@ -12,12 +12,15 @@ import type {
   OptimizeRequest,
   OptimizeResponse,
   StopInput,
+  TimeSettings,
 } from "@/lib/types";
 import { CostSettingsPanel } from "./CostSettingsPanel";
 import { OsmRouteMap } from "./OsmRouteMap";
 import { ModeToggle } from "./ModeToggle";
 import { ResultCards } from "./ResultCards";
 import { RouteMap } from "./RouteMap";
+import { ScheduleList } from "./ScheduleList";
+import { TimeSettingsPanel } from "./TimeSettingsPanel";
 import { StopList, roleOf } from "./StopList";
 
 const PASSWORD_STORAGE_KEY = "route-optimizer:password";
@@ -36,14 +39,23 @@ export function buildRequest(
   roundTrip: boolean,
   settings: CostSettings,
   mode: OptimizationMode,
+  time: TimeSettings,
 ): OptimizeRequest {
   const list = stops.map((s) => ({
     address: s.address.trim(),
     service_time_minutes: s.serviceMinutes,
     place_id: s.placeId ?? null,
+    time_window_start: s.windowStart || null,
+    time_window_end: s.windowEnd || null,
   }));
   if (roundTrip && list[0]) {
-    list.push({ ...list[0], service_time_minutes: 0 });
+    // Rückkehr zum Start: ohne Aufenthalt und ohne das Zeitfenster des Starts
+    list.push({
+      ...list[0],
+      service_time_minutes: 0,
+      time_window_start: null,
+      time_window_end: null,
+    });
   }
   return {
     stops: list,
@@ -52,6 +64,10 @@ export function buildRequest(
     hourly_wage_eur: settings.hourlyWage,
     mode,
     emission_type: settings.emissionType,
+    start_time: time.startTime || null,
+    breaks_enabled: time.breaksEnabled,
+    max_shift_hours: Number.isFinite(time.maxShiftHours) ? time.maxShiftHours : null,
+    time_profile_enabled: time.timeProfileEnabled,
   };
 }
 
@@ -176,6 +192,12 @@ function DashboardContent({
     emissionType: "GASOLINE",
   });
   const [mode, setMode] = useState<OptimizationMode>("TOTAL_COST");
+  const [timeSettings, setTimeSettings] = useState<TimeSettings>({
+    startTime: "",
+    breaksEnabled: true,
+    maxShiftHours: 10,
+    timeProfileEnabled: true,
+  });
   const [result, setResult] = useState<OptimizeResponse | null>(null);
   const [resultRoundTrip, setResultRoundTrip] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -218,6 +240,12 @@ function DashboardContent({
       ),
     );
 
+  const windowsValid = stops.every(
+    (s) => !(s.windowStart && s.windowEnd && s.windowStart >= s.windowEnd),
+  );
+  const shiftValid =
+    !Number.isFinite(timeSettings.maxShiftHours) ||
+    (timeSettings.maxShiftHours >= 1 && timeSettings.maxShiftHours <= 24);
   const settingsValid = [settings.consumption, settings.fuelPrice, settings.hourlyWage].every(
     (v) => Number.isFinite(v) && v >= 0,
   );
@@ -225,6 +253,8 @@ function DashboardContent({
   const canSubmit =
     !loading &&
     settingsValid &&
+    windowsValid &&
+    shiftValid &&
     filled === stops.length &&
     stops.length >= 2 &&
     stops.length + (roundTrip ? 1 : 0) <= maxStops &&
@@ -244,7 +274,7 @@ function DashboardContent({
       setPasswordError(false);
       if (passwordRequired) storePassword(password);
       const response = await optimizeRoute(
-        buildRequest(stops, roundTrip, settings, mode),
+        buildRequest(stops, roundTrip, settings, mode, timeSettings),
         passwordRequired ? password : undefined,
       );
       setResult(response);
@@ -347,6 +377,10 @@ function DashboardContent({
         </Panel>
 
         <Panel>
+          <TimeSettingsPanel value={timeSettings} onChange={setTimeSettings} />
+        </Panel>
+
+        <Panel>
           <ModeToggle value={mode} onChange={setMode} />
           <button
             type="submit"
@@ -408,27 +442,7 @@ function DashboardContent({
             {result && (
               <>
                 <Panel title="Optimierte Reihenfolge">
-                  <ol className="flex flex-col gap-1.5 text-sm">
-                    {result.stops.map((s, i) => (
-                      <li key={`${s.position}-${s.input_index}`} className="flex gap-2">
-                        <span className="w-5 shrink-0 text-right font-semibold text-accent-text tabular-nums">
-                          {s.position}.
-                        </span>
-                        <span className="min-w-0 text-fg">
-                          {s.address}
-                          {s.service_time_minutes > 0 && (
-                            <span className="text-fg-subtle"> · {s.service_time_minutes} min</span>
-                          )}
-                          {i > 0 && result.optimized.legs[i - 1] && (
-                            <span className="block text-xs text-fg-subtle">
-                              +{formatKm(result.optimized.legs[i - 1]!.distance_km)},{" "}
-                              {formatDuration(result.optimized.legs[i - 1]!.driving_minutes)} Fahrt
-                            </span>
-                          )}
-                        </span>
-                      </li>
-                    ))}
-                  </ol>
+                  <ScheduleList result={result} />
                 </Panel>
 
                 {primary && (

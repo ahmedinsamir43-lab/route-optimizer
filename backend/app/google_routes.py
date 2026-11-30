@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
@@ -34,6 +35,10 @@ class GoogleApiError(RuntimeError):
     def __init__(self, message: str, status_code: int | None = None) -> None:
         super().__init__(message)
         self.status_code = status_code
+
+
+def rfc3339(moment: datetime) -> str:
+    return moment.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def waypoint(stop: Stop) -> dict[str, Any]:
@@ -190,7 +195,12 @@ class RoutesClient:
             "X-Goog-FieldMask": field_mask,
         }
 
-    async def compute_matrix(self, stops: list[Stop], traffic_aware: bool = True) -> TravelMatrix:
+    async def compute_matrix(
+        self,
+        stops: list[Stop],
+        traffic_aware: bool = True,
+        departure_time: datetime | None = None,
+    ) -> TravelMatrix:
         """Matrix aller Stopps. Abrechnung je Element (Anzahl Start- x Zielpunkte).
 
         traffic_aware=False: Fahrzeiten ohne Verkehrslage, SKU-Stufe Essentials.
@@ -206,6 +216,8 @@ class RoutesClient:
             "regionCode": self._region,
             "units": "METRIC",
         }
+        if traffic_aware and departure_time is not None:
+            body["departureTime"] = rfc3339(departure_time)  # Verkehrsprognose zur Abfahrt
         response = await self._http.post(
             MATRIX_URL, json=body, headers=self._headers(MATRIX_FIELD_MASK)
         )
@@ -275,7 +287,10 @@ class RoutesClient:
         return await asyncio.gather(*tasks, return_exceptions=True)
 
     async def compute_route_single(
-        self, ordered_stops: list[Stop], traffic_aware: bool = False
+        self,
+        ordered_stops: list[Stop],
+        traffic_aware: bool = False,
+        departure_time: datetime | None = None,
     ) -> LegRoute:
         """Eine Detailroute über alle Stopps, ohne Alternativrouten, max. 10 Zwischenziele.
 
@@ -294,6 +309,8 @@ class RoutesClient:
             "regionCode": self._region,
             "units": "METRIC",
         }
+        if traffic_aware and departure_time is not None:
+            body["departureTime"] = rfc3339(departure_time)
         response = await self._http.post(
             ROUTES_URL, json=body, headers=self._headers(ESSENTIALS_ROUTES_FIELD_MASK)
         )

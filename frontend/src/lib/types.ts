@@ -6,6 +6,18 @@ export interface StopInput {
   address: string;
   placeId?: string;
   serviceMinutes: number;
+  /** Hartes Zeitfenster (HH:MM), leer = kein Fenster */
+  windowStart?: string;
+  windowEnd?: string;
+}
+
+export interface TimeSettings {
+  /** datetime-local (YYYY-MM-DDTHH:MM), leer = jetzt */
+  startTime: string;
+  breaksEnabled: boolean;
+  /** Stunden; NaN/leer = keine Grenze */
+  maxShiftHours: number;
+  timeProfileEnabled: boolean;
 }
 
 export interface CostSettings {
@@ -16,12 +28,56 @@ export interface CostSettings {
 }
 
 export interface OptimizeRequest {
-  stops: { address: string; service_time_minutes: number; place_id?: string | null }[];
+  stops: {
+    address: string;
+    service_time_minutes: number;
+    place_id?: string | null;
+    time_window_start?: string | null;
+    time_window_end?: string | null;
+  }[];
   fuel_consumption_l_per_100km: number;
   fuel_price_eur_per_l: number;
   hourly_wage_eur: number;
   mode: OptimizationMode;
   emission_type: EmissionType;
+  start_time?: string | null;
+  breaks_enabled: boolean;
+  max_shift_hours: number | null;
+  time_profile_enabled: boolean;
+}
+
+export interface ScheduleStop {
+  position: number;
+  input_index: number;
+  arrival: string;
+  service_start: string;
+  departure: string;
+  wait_minutes: number;
+  late_minutes: number;
+  window_start: string | null;
+  window_end: string | null;
+}
+
+export interface ScheduleBreak {
+  after_position: number;
+  start: string;
+  minutes: number;
+}
+
+export interface TimePlan {
+  start: string;
+  end: string;
+  stops: ScheduleStop[];
+  breaks: ScheduleBreak[];
+  driving_minutes: number;
+  waiting_minutes: number;
+  break_minutes: number;
+  service_minutes: number;
+  shift_minutes: number;
+  window_violations: number;
+  late_minutes: number;
+  shift_exceeded: boolean;
+  driving_limit_exceeded: boolean;
 }
 
 export interface LatLng {
@@ -47,12 +103,15 @@ export interface RouteSummary {
   distance_km: number;
   driving_minutes: number;
   service_minutes: number;
+  waiting_minutes: number;
+  break_minutes: number;
   total_minutes: number;
   fuel_liters: number;
   fuel_cost_eur: number;
   labor_cost_eur: number;
   total_cost_eur: number;
   legs: Leg[];
+  timeplan: TimePlan | null;
 }
 
 export interface Savings {
@@ -96,5 +155,8 @@ export interface OptimizeResponse {
   alternative_route: RouteGeometry | null;
   google_maps_urls: string[];
   traffic_aware: boolean;
+  traffic_forecast: boolean;
+  time_dependent: boolean;
+  start_time: string | null;
   warnings: string[];
 }

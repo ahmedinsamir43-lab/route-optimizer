@@ -203,3 +203,44 @@ def test_settings_defaults(monkeypatch) -> None:
 
 def test_addresses_fixture_has_six_stops() -> None:
     assert len(ADDRESSES) == 6
+
+
+def test_api_time_windows_breaks_and_future_departure(client_factory) -> None:
+    from datetime import datetime, timedelta
+
+    from app.timeplan import LOCAL_TZ
+
+    tomorrow = (datetime.now(LOCAL_TZ) + timedelta(days=1)).replace(
+        hour=7, minute=0, second=0, microsecond=0
+    )
+    client, calls = client_factory()
+    payload = _payload()
+    payload["start_time"] = tomorrow.strftime("%Y-%m-%dT%H:%M")
+    payload["time_profile_enabled"] = True
+    # Kunde D (km 40) muss bis 07:50 bedient werden -> wird zuerst angefahren
+    payload["stops"][3]["time_window_end"] = "07:50"
+    response = client.post("/api/optimize", json=payload)
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["optimized"]["order"][1] == 3
+    plan = data["optimized"]["timeplan"]
+    assert plan["window_violations"] == 0
+    assert plan["stops"][1]["window_end"] == "07:50"
+    assert data["original"]["timeplan"]["window_violations"] == 1
+    assert data["time_dependent"] is True
+    assert data["traffic_forecast"] is True
+    matrix_body = next(c["body"] for c in calls if c["url"] == MATRIX_URL)
+    assert matrix_body["departureTime"].endswith("Z")  # Verkehrsprognose zur Abfahrt
+
+
+def test_api_rejects_past_start_and_bad_window(client_factory) -> None:
+    client, calls = client_factory()
+    payload = _payload()
+    payload["start_time"] = "2020-01-01T08:00"
+    response = client.post("/api/optimize", json=payload)
+    assert response.status_code == 422 and "Vergangenheit" in response.json()["detail"]
+    payload = _payload()
+    payload["stops"][1]["time_window_start"] = "10:00"
+    payload["stops"][1]["time_window_end"] = "09:00"
+    assert client.post("/api/optimize", json=payload).status_code == 422
+    assert calls == []

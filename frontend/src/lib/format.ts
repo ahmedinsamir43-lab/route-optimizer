@@ -28,3 +28,22 @@ export function savingTone(value: number, epsilon = 0.005): "good" | "bad" | "ne
   if (value < -epsilon) return "bad";
   return "neutral";
 }
+
+const clock = new Intl.DateTimeFormat("de-DE", {
+  hour: "2-digit",
+  minute: "2-digit",
+  timeZone: "Europe/Berlin",
+});
+const dayClock = new Intl.DateTimeFormat("de-DE", {
+  weekday: "short",
+  day: "2-digit",
+  month: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  timeZone: "Europe/Berlin",
+});
+
+/** Uhrzeit (HH:MM) eines ISO-Zeitpunkts in deutscher Ortszeit. */
+export const formatClock = (iso: string) => clock.format(new Date(iso));
+/** Wochentag, Datum und Uhrzeit eines ISO-Zeitpunkts in deutscher Ortszeit. */
+export const formatDayClock = (iso: string) => dayClock.format(new Date(iso));

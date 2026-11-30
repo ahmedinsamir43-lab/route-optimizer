@@ -179,6 +179,8 @@ def _payload(mode: str = "DISTANCE", addresses: list[str] | None = None) -> dict
         "fuel_price_eur_per_l": 1.75,
         "hourly_wage_eur": 25.0,
         "mode": mode,
+        # Deterministisch: Verkehrsprofil hängt sonst von der Uhrzeit des Testlaufs ab
+        "time_profile_enabled": False,
     }
 
 

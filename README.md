@@ -218,7 +218,7 @@ Standardmäßig ist die Webapp **öffentlich ohne Passwort** nutzbar, etwa für 
 
 ### 6.1 Problemklasse
 
-Gesucht ist eine Reihenfolge der Zwischenstopps bei festem Start (erster Eintrag) und festem Ziel (letzter Eintrag). Formal handelt es sich um ein **offenes, asymmetrisches Traveling-Salesman-Problem** (Hamiltonpfad minimaler Kosten). Die Asymmetrie (c<sub>ij</sub> ≠ c<sub>ji</sub>) entsteht durch Einbahnstraßen, Abbiegebeschränkungen und richtungsabhängige Verkehrslage. Eine Rundtour wird abgebildet, indem das Frontend den Start als Ziel wiederholt (Option *Rundtour*). Kapazitäten und Zeitfenster sind nicht modelliert; das Problem ist damit kein Vehicle Routing Problem im engeren Sinne (vgl. Toth/Vigo 2014).
+Gesucht ist eine Reihenfolge der Zwischenstopps bei festem Start (erster Eintrag) und festem Ziel (letzter Eintrag); zu zeitlichen Restriktionen siehe Abschnitt 6.5. Formal handelt es sich um ein **offenes, asymmetrisches Traveling-Salesman-Problem** (Hamiltonpfad minimaler Kosten). Die Asymmetrie (c<sub>ij</sub> ≠ c<sub>ji</sub>) entsteht durch Einbahnstraßen, Abbiegebeschränkungen und richtungsabhängige Verkehrslage. Eine Rundtour wird abgebildet, indem das Frontend den Start als Ziel wiederholt (Option *Rundtour*). Kapazitäten und Zeitfenster sind nicht modelliert; das Problem ist damit kein Vehicle Routing Problem im engeren Sinne (vgl. Toth/Vigo 2014).
 
 ### 6.2 Kosten je Abschnitt i → j
 
@@ -246,7 +246,25 @@ Die Summe der Aufenthaltszeiten ist bei festem Stoppset reihenfolgeunabhängig. 
 
 OR-Tools Routing mit der Eröffnungsheuristik *Path Cheapest Arc* und der Metaheuristik *Guided Local Search* (Voudouris/Tsang 1999). Das Zeitlimit beträgt 1 s + 0,15 s je Knoten, höchstens 5 s. Das Verfahren ist heuristisch und weist keine Optimalität nach. In den Tests stimmt es bei zufälligen asymmetrischen Instanzen mit 8 Knoten mit der Vollenumeration überein. Eine Absicherung verhindert, dass die ausgegebene Reihenfolge schlechter ist als die Eingabe.
 
-### 6.5 API-Ablauf
+### 6.5 Zeitliche Restriktionen
+
+Mit Zeitfenstern, Pausen und zeitabhängigen Fahrzeiten wird aus dem offenen TSP ein **offenes TSP mit Zeitfenstern und zeitabhängigen Reisezeiten** (TD-TSPTW; vgl. Solomon 1987; Malandraki/Daskin 1992; Ichoua et al. 2003), ergänzt um Fahrerarbeitszeiten (vgl. Goel 2009).
+
+| Restriktion | Modellierung im Löser (OR-Tools, Zeitdimension) | Exakte Nachrechnung (Zeitplan) |
+|---|---|---|
+| **Zeitfenster (hart)** je Stopp, Eingabe HH:MM | Bedienbeginn ∈ [a, b]; Ankunft vor a ⇒ Wartezeit (Schlupf) | Wartezeit bis a; Bedienbeginn nach b ⇒ Verletzung |
+| **Lenkzeitunterbrechung** (Art. 7 VO (EG) Nr. 561/2006) | Pausenintervalle à 45 min, spätestens alle 4,5 h (konservativ über die Gesamtzeit) | Pause exakt bei Erreichen von 4,5 h **Lenkzeit**, auch mitten auf einem Abschnitt |
+| **Tageslenkzeit** max. 9 h (Art. 6) | – | Warnhinweis bei Überschreitung |
+| **Maximale Schichtlänge** (Standard 10 h, vgl. § 3 ArbZG) | Obergrenze für das Tourende | Warnhinweis bei Überschreitung |
+| **Tageszeitabhängige Fahrzeiten** | Kantenzeit zur geschätzten Abfahrtszeit des Ausgangsknotens; iterativ neu gelöst (max. 3 Iterationen) | Jede Fahrt mit dem Faktor ihrer tatsächlichen Abfahrtszeit |
+
+**Zeitabhängige Fahrzeit:** τ_ij(t) = τ_ij(t₀) · f(t) / f(t₀). τ_ij(t₀) liefert Google für die geplante Abfahrt t₀ (Live-Verkehr bzw. Verkehrsprognose für eine spätere Abfahrt; ohne Verkehrslage gilt f(t₀) = 1). f ist ein stündliches Ganglinienprofil der Reisezeit relativ zur freien Fahrt mit Morgen- und Nachmittagsspitze (Werktag bis Faktor 1,35, Nacht 1,0, Wochenende flacher), zwischen den Stunden linear interpoliert (`backend/app/timeplan.py`). Für spätere Abschnitte entstehen so **keine zusätzlichen Google-Abfragen**; der Kostenlos-Modus bleibt erhalten.
+
+**Verfahren:** (1) Zeitplan der aktuellen Reihenfolge simulieren ⇒ Abfahrtszeit je Knoten; (2) Fahrzeiten zeitabhängig bewerten und das Modell mit Zeitfenstern, Pausen und Schichtgrenze lösen; (3) Ergebnis exakt simulieren; Wiederholung bis zur Stabilität. Ist das Modell unlösbar, folgen ein Versuch ohne Pausen im Löser (Pausen dann nur in der Simulation) und ein Ersatzmodell, das Verspätungen minimiert; Verletzungen werden ausgewiesen. Bewertet wird lexikografisch: Zeitfensterverletzungen, Verspätung, Schichtüberschreitung, Zielwert. Die Eingabereihenfolge ist stets Kandidat. In den Modi „Schnellste Zeit“ und „Niedrigste Gesamtkosten“ gehen Warte- und Pausenzeiten über Schlupfkosten der Zeitdimension in die Zielfunktion ein (1 je Sekunde bzw. Stundenlohn in Zehntel-Cent je Sekunde); „Schnellste Zeit“ minimiert damit die Einsatzdauer, nicht nur die reine Fahrzeit.
+
+**Kennzahlen mit Zeitplan:** Gesamteinsatzzeit = Lenkzeit + Bedienzeit + Wartezeit + Pausen. Personalkosten = (Einsatzzeit − Pausen) · Stundenlohn, da Ruhepausen keine Arbeitszeit sind (§ 2 Abs. 1, § 4 ArbZG); Wartezeit beim Kunden wird bezahlt.
+
+### 6.6 API-Ablauf
 
 Im Kostenlos-Modus entfallen in Schritt 1 die Verkehrslage (`TRAFFIC_UNAWARE`) und in Schritt 4 die Einzelabfragen: Es gibt genau eine `computeRoutes`-Anfrage mit Zwischenzielen, ohne Alternativ- und Referenzrouten (Abschnitt 4.1). Die folgende Beschreibung gilt für den erweiterten Modus.
 
@@ -273,10 +291,19 @@ Aussagen mit **[zu verifizieren]** beruhen auf dem Kenntnisstand zur Google-Doku
 | A9 | Nicht auffindbare Adressen werden daran erkannt, dass der Stopp in der Matrix mit keinem anderen Stopp verbunden ist (HTTP 422). | Die Routes API meldet Geokodierungsfehler elementweise. |
 | A10 | Ratenbegrenzung und Tageskontingent werden im Arbeitsspeicher einer Backend-Instanz gezählt. | Nach Skalierung auf null beginnen sie neu; die Client-IP aus `X-Forwarded-For` ist fälschbar. Die kostenrelevante Grenze bilden daher die Monatszähler in Firestore (A11). |
 | A11 | Die Monatszähler bilden die Abrechnung der Google Maps Platform nach (Matrix: n² Elemente; Route: 1 Anfrage; Vorschlag: 1 Anfrage). | Zählung konservativ: auch fehlgeschlagene Anfragen werden gezählt. Die Einordnung von Adressvorschlägen ohne abschließenden Place-Details-Abruf als einzeln abgerechnete Anfragen ist an der aktuellen Preisliste zu prüfen. **[zu verifizieren]** |
-| A12 | Live-Verkehr bezieht sich auf die Abfahrt zum Anfragezeitpunkt. | Die Verkehrslage zu späteren Ankunftszeiten an den Stopps wird nicht prognostiziert (kein zeitabhängiges TSP). Nach Ausschöpfung des Live-Kontingents beruhen Fahrzeiten auf `TRAFFIC_UNAWARE`; das Ergebnis ist entsprechend gekennzeichnet. |
+| A12 | Live-Verkehr bzw. Verkehrsprognose von Google gilt für die geplante Abfahrt t₀; spätere Abschnitte werden über das Ganglinienprofil skaliert (A13). | Nach Ausschöpfung des Live-Kontingents beruhen Fahrzeiten auf `TRAFFIC_UNAWARE`; das Ergebnis ist entsprechend gekennzeichnet. |
+| A13 | Ganglinienprofil der Reisezeit (Werktag: Spitzen 7–9 Uhr und 16–18 Uhr bis Faktor 1,35; Nacht 1,0; Wochenende bis 1,12), bundesweit einheitlich. | Vereinfachung ohne regionale oder streckentypbezogene Differenzierung; die Faktoren sind plausibel gewählt, aber nicht empirisch kalibriert. **[zu verifizieren]**, z. B. an Verkehrsindizes oder Dauerzählstellen. |
+| A14 | Bedienzeiten beim Kunden sind „andere Arbeiten“ und unterbrechen die Lenkzeit nicht; Wartezeit von mindestens 45 min gilt als Fahrtunterbrechung. Geteilte Unterbrechungen (15 + 30 min) und die zweimal wöchentliche Verlängerung der Tageslenkzeit auf 10 h werden nicht genutzt. | Konservative, aber nicht vollständige Abbildung der VO (EG) Nr. 561/2006; Wochen- und Doppelwochenlenkzeiten sowie Ruhezeiten zwischen Schichten sind nicht modelliert. |
+| A15 | Zeitfenster gelten für den Kalendertag der Abfahrt (Ortszeit Europe/Berlin); eine Tour endet innerhalb von 36 h. | Mehrtägige Touren und Fenster über Mitternacht sind nicht abgebildet. |
+| A16 | Die iterative Behandlung zeitabhängiger Fahrzeiten ist eine Heuristik ohne Optimalitätsgarantie; die FIFO-Eigenschaft (spätere Abfahrt ⇒ keine frühere Ankunft) ist durch die stückweise lineare Interpolation näherungsweise, nicht streng gewährleistet. | Vgl. Ichoua et al. (2003) zur Modellierung mit FIFO-konsistenten Geschwindigkeitsprofilen. |
 
 ## 8. Literatur und Quellen
 
+- Goel, A. (2009): Vehicle Scheduling and Routing with Drivers' Working Hours. *Transportation Science* 43(1), S. 17–26.
+- Ichoua, S.; Gendreau, M.; Potvin, J.-Y. (2003): Vehicle Dispatching with Time-Dependent Travel Times. *European Journal of Operational Research* 144(2), S. 379–396.
+- Malandraki, C.; Daskin, M. S. (1992): Time Dependent Vehicle Routing Problems: Formulations, Properties and Heuristic Algorithms. *Transportation Science* 26(3), S. 185–200.
+- Solomon, M. M. (1987): Algorithms for the Vehicle Routing and Scheduling Problems with Time Window Constraints. *Operations Research* 35(2), S. 254–265.
+- Arbeitszeitgesetz (ArbZG) vom 6. Juni 1994, insb. §§ 2–4.
 - Applegate, D. L.; Bixby, R. E.; Chvátal, V.; Cook, W. J. (2006): *The Traveling Salesman Problem: A Computational Study*. Princeton: Princeton University Press.
 - Dantzig, G.; Fulkerson, R.; Johnson, S. (1954): Solution of a Large-Scale Traveling-Salesman Problem. *Journal of the Operations Research Society of America* 2(4), S. 393–410.
 - Toth, P.; Vigo, D. (Hrsg.) (2014): *Vehicle Routing: Problems, Methods, and Applications*. 2. Aufl. Philadelphia: SIAM.
