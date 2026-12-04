@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import os
 import secrets
 import threading
 import time
@@ -61,8 +62,10 @@ from .schemas import (
     CustomerIn,
     DemoLoginIn,
     DepotIn,
+    DriverEventIn,
     DriverIn,
     DriverIncidentIn,
+    DutyIn,
     IncidentActionIn,
     LoginIn,
     MaintenanceIn,
@@ -71,6 +74,7 @@ from .schemas import (
     PairIn,
     PairRedeemIn,
     PasswordChangeIn,
+    PositionBatchIn,
     PositionIn,
     ReasonIn,
     ReplacementIn,
@@ -355,6 +359,26 @@ def pair_create(body: PairIn, ctx: Dispatch) -> dict[str, object]:
         "ttl_seconds": PAIR_TTL_S,
         "driver": {"id": body.driver_id, "name": name},
         "path": f"/fahrer-app?code={code}",
+    }
+
+
+DEFAULT_APK_URL = (
+    "https://github.com/ahmedinsamir43-lab/route-optimizer/releases/download/"
+    "fahrer-app/tms-fahrer.apk"
+)
+
+
+@router.get("/app/info")
+def app_info() -> dict[str, object]:
+    """Öffentlich: Bezugsquelle der Android-Fahrer-App (Download-Link für den QR-Code)."""
+    url = os.getenv("TMS_ANDROID_APK_URL", DEFAULT_APK_URL).strip()
+    return {
+        "android": {
+            "url": url or None,
+            "package": "de.tmsdemo.fahrer",
+            "min_android": "7.0",
+            "signed_for_store": False,
+        }
     }
 
 
@@ -835,14 +859,14 @@ def vehicle_maintenance(vehicle_id: str, body: MaintenanceIn, ctx: MasterData) -
 def driver_create(body: DriverIn, ctx: MasterData) -> dict[str, object]:
     with ctx.ws.change(ctx.actor, "create", "driver") as s:
         d = cmd.save_driver(s, body)
-    return _ok(s, driver=d.model_dump(mode="json"))
+    return _ok(s, driver=d.model_dump(mode="json", exclude={"duty_log"}))
 
 
 @router.put("/drivers/{driver_id}")
 def driver_update(driver_id: str, body: DriverIn, ctx: MasterData) -> dict[str, object]:
     with ctx.ws.change(ctx.actor, "update", "driver", driver_id) as s:
         d = cmd.save_driver(s, body, driver_id)
-    return _ok(s, driver=d.model_dump(mode="json"))
+    return _ok(s, driver=d.model_dump(mode="json", exclude={"duty_log"}))
 
 
 @router.delete("/drivers/{driver_id}")
@@ -856,14 +880,14 @@ def driver_delete(driver_id: str, ctx: MasterData) -> dict[str, object]:
 def absence_add(driver_id: str, body: AbsenceIn, ctx: MasterData) -> dict[str, object]:
     with ctx.ws.change(ctx.actor, "absence_add", "driver", driver_id, body.reason) as s:
         d = cmd.add_absence(s, driver_id, body)
-    return _ok(s, driver=d.model_dump(mode="json"))
+    return _ok(s, driver=d.model_dump(mode="json", exclude={"duty_log"}))
 
 
 @router.delete("/drivers/{driver_id}/absences/{index}")
 def absence_remove(driver_id: str, index: int, ctx: MasterData) -> dict[str, object]:
     with ctx.ws.change(ctx.actor, "absence_remove", "driver", driver_id) as s:
         d = cmd.remove_absence(s, driver_id, index)
-    return _ok(s, driver=d.model_dump(mode="json"))
+    return _ok(s, driver=d.model_dump(mode="json", exclude={"duty_log"}))
 
 
 # =========================================================================== Aufträge
@@ -1094,20 +1118,28 @@ def _driver_response(s: Snapshot, tour_id: str) -> dict[str, object]:
 
 
 @router.post("/driver/tours/{tour_id}/start")
-def driver_start(tour_id: str, ctx: DriverApp, driver_id: str | None = None) -> dict[str, object]:
+def driver_start(
+    tour_id: str, ctx: DriverApp, body: DriverEventIn | None = None, driver_id: str | None = None
+) -> dict[str, object]:
     did = _driver_id(ctx, driver_id)
+    at = body.at if body else None
     with ctx.ws.change(ctx.actor, "driver_start", "tour", tour_id) as s:
-        ops.driver_start(s, tour_id, did)
+        ops.driver_start(s, tour_id, did, at)
     return _driver_response(s, tour_id)
 
 
 @router.post("/driver/tours/{tour_id}/stops/{stop_id}/arrive")
 def driver_arrive(
-    tour_id: str, stop_id: str, ctx: DriverApp, driver_id: str | None = None
+    tour_id: str,
+    stop_id: str,
+    ctx: DriverApp,
+    body: DriverEventIn | None = None,
+    driver_id: str | None = None,
 ) -> dict[str, object]:
     did = _driver_id(ctx, driver_id)
+    at = body.at if body else None
     with ctx.ws.change(ctx.actor, "driver_arrive", "tour", tour_id, stop_id) as s:
-        ops.driver_arrive(s, tour_id, stop_id, did)
+        ops.driver_arrive(s, tour_id, stop_id, did, at)
     return _driver_response(s, tour_id)
 
 
@@ -1117,7 +1149,7 @@ def driver_complete(
 ) -> dict[str, object]:
     did = _driver_id(ctx, driver_id)
     with ctx.ws.change(ctx.actor, "driver_complete", "tour", tour_id, stop_id) as s:
-        ops.driver_complete(s, tour_id, stop_id, did, body.pod_name, body.note)
+        ops.driver_complete(s, tour_id, stop_id, did, body.pod_name, body.note, body.at)
     return _driver_response(s, tour_id)
 
 
@@ -1127,7 +1159,7 @@ def driver_fail(
 ) -> dict[str, object]:
     did = _driver_id(ctx, driver_id)
     with ctx.ws.change(ctx.actor, "driver_fail", "tour", tour_id, f"{stop_id}: {body.reason}") as s:
-        ops.driver_fail(s, tour_id, stop_id, did, body.reason)
+        ops.driver_fail(s, tour_id, stop_id, did, body.reason, body.at)
     return _driver_response(s, tour_id)
 
 
@@ -1137,8 +1169,20 @@ def driver_position(
 ) -> dict[str, object]:
     did = _driver_id(ctx, driver_id)
     with ctx.ws.change(ctx.actor, "position", "tour", tour_id, audit=False) as s:
-        stored = ops.driver_position(s, tour_id, did, body.lat, body.lng, body.source)
+        stored = ops.driver_position(s, tour_id, did, body.lat, body.lng, body.source, body.at)
     return {"ok": True, "stored": stored, "at": s.now.isoformat()}
+
+
+@router.post("/driver/tours/{tour_id}/positions")
+def driver_positions(
+    tour_id: str, body: PositionBatchIn, ctx: DriverApp, driver_id: str | None = None
+) -> dict[str, object]:
+    """Mehrere Positionen auf einmal (Nachsenden aus dem Offline-Puffer)."""
+    did = _driver_id(ctx, driver_id)
+    points = [(p.lat, p.lng, p.at) for p in body.points]
+    with ctx.ws.change(ctx.actor, "position", "tour", tour_id, audit=False) as s:
+        stored = ops.driver_positions(s, tour_id, did, points, body.source)
+    return {"ok": True, "stored": stored, "count": len(points), "at": s.now.isoformat()}
 
 
 @router.post("/driver/tours/{tour_id}/activity")
@@ -1147,8 +1191,35 @@ def driver_activity(
 ) -> dict[str, object]:
     did = _driver_id(ctx, driver_id)
     with ctx.ws.change(ctx.actor, "driver_activity", "tour", tour_id, body.activity) as s:
-        ops.driver_activity(s, tour_id, did, body.activity)
+        ops.driver_activity(s, tour_id, did, body.activity, body.at)
     return _driver_response(s, tour_id)
+
+
+def _duty_driver(ctx: Ctx, driver_id: str | None) -> str:
+    did = _driver_id(ctx, driver_id)
+    if did is None:
+        raise HTTPException(status_code=422, detail="Fahrer auswählen")
+    return did
+
+
+@router.get("/driver/duty")
+def driver_duty(ctx: DriverApp, driver_id: str | None = None) -> dict[str, object]:
+    """Lenk-, Ruhe- und Arbeitszeiten aus dem Tätigkeitsprotokoll (keine Tachographendaten)."""
+    did = _duty_driver(ctx, driver_id)
+    with _lock(ctx):
+        s = ctx.read()
+        return {"meta": _meta(s), "duty": ops.duty_view(s, did)}
+
+
+@router.post("/driver/duty")
+def driver_duty_set(
+    body: DutyIn, ctx: DriverApp, driver_id: str | None = None
+) -> dict[str, object]:
+    did = _duty_driver(ctx, driver_id)
+    source = "driver_app" if ctx.principal.role == Role.DRIVER else "dispatch"
+    with ctx.ws.change(ctx.actor, "driver_duty", "driver", did, body.activity) as s:
+        ops.duty_set(s, did, body.activity, body.at, source)
+    return {"meta": _meta(s), "duty": ops.duty_view(s, did)}
 
 
 @router.post("/driver/tours/{tour_id}/incident", status_code=201)

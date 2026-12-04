@@ -247,6 +247,26 @@ Ab Phase 4 werden Empfehlungen zu ausführbaren Vorschlägen mit Bestätigungsdi
 - **Kopplungscode:** `POST auth/pair` (Recht `dispatch`) erzeugt einen sechsstelligen Code für einen Fahrer, `POST auth/pair/redeem` (öffentlich, 8 Versuche je Minute und IP) löst ihn einmalig ein. Codes liegen nur im Arbeitsspeicher (eine Backend-Instanz) und gelten 10 Minuten. Demo: Die Fahrersitzung erhält dieselbe Sandbox-ID wie die Disposition. Betrieb: Es wird das aktive Fahrerkonto verwendet oder ein Gerätekonto mit unbekanntem Zufallspasswort angelegt.
 - **Übernahme simulierter Touren:** Die Fahrer-App zeigt laufende simulierte Touren mit ihrem simulierten Fortschritt. Die erste Rückmeldung friert diesen Stand ein und gleicht den gespeicherten Status an (`in_progress`, `completed`, `aborted`).
 - **Android-App (`android-app/`):** Capacitor-Hülle, die `<Webapp>/fahrer-app` lädt. Über die Capacitor-Brücke nutzt die Fahrer-App das Plugin *background-geolocation* (Vordergrunddienst, Benachrichtigung „Tour läuft – Standort wird übertragen“); im Browser bleibt es bei `navigator.geolocation` bei geöffneter Seite. Positionen werden höchstens alle 30 s und nur während einer laufenden Tour gesendet.
+- **Offline-Puffer:** Rückmeldungen (Start, Ankunft, Zustellung, Fehlversuch, Tätigkeit, Meldung) und Positionen gehen über eine Warteschlange im Gerätespeicher (`frontend/src/lib/tms/outbox.ts`, FIFO). Vorübergehende Fehler (keine Verbindung, 401, 408, 429, 5xx) werden alle 15 s und bei wiederhergestellter Verbindung erneut gesendet; dauerhafte Ablehnungen erscheinen als „Nicht übernommen“. Jede Meldung trägt den Gerätezeitstempel `at`. Das Backend übernimmt ihn nur im Betrieb (Echtzeituhr), begrenzt auf die letzten 24 h und nicht vor das letzte Ereignis der Tour; Positionen werden gebündelt (`POST driver/tours/{id}/positions`, höchstens 500 Punkte je Anfrage) und zeitlich einsortiert. Ein Service Worker (`public/sw.js`) hält die Seite `/fahrer-app` und ihre statischen Dateien vor; Schnittstellenantworten werden nicht vom Service Worker, sondern als zuletzt geladene Touren im Gerätespeicher gehalten.
+- **Navigation:** Übergabe an die Navigations-App des Geräts über Google-Maps-URLs (`dir_action=navigate`, Restroute mit höchstens 9 Zwischenzielen) bzw. `geo:`-URI unter Android. Es entstehen keine API-Kosten.
+- **Verteilung der APK:** GitHub-Release `fahrer-app` (Vorabversion), Datei `tms-fahrer.apk` mit SHA-256-Prüfsumme; `versionCode` entspricht der Laufnummer des Workflows. `GET app/info` (öffentlich) liefert die Download-Adresse für die Installationsseite `/fahrer-app/installieren`.
+
+### 7b Tätigkeitsprotokoll, Lenk- und Ruhezeiten
+
+Je Fahrer wird ein Tätigkeitsprotokoll (`Driver.duty_log`, 35 Tage) mit den Tätigkeiten *Lenken*, *Arbeit*, *Bereitschaft*, *Pause* und *Ruhe* geführt. Einträge entstehen automatisch aus Tourereignissen (Tourstart → Arbeit, Abfahrt/Zustellung/Fehlversuch → Lenken, Ankunft → Arbeit, Tourende → Ruhe, Panne → Bereitschaft) oder manuell über die Tätigkeitstasten der Fahrer-App (`POST driver/duty`). In der Demo werden simulierte Einträge aus dem Simulationsverlauf erzeugt und als `simulated` gekennzeichnet. `duty.evaluate` (`backend/app/tms/duty.py`) prüft:
+
+| Regel | Grenzwert | Grundlage |
+|---|---|---|
+| Lenkzeitblock | 4,5 h, danach 45 min Pause oder 15 + 30 min | VO (EG) 561/2006 Art. 7 |
+| Tageslenkzeit | 9 h, zweimal je Woche 10 h | Art. 6 Abs. 1 |
+| Wochen- und Doppelwochenlenkzeit | 56 h bzw. 90 h | Art. 6 Abs. 2 und 3 |
+| Tägliche Ruhezeit | 11 h, höchstens dreimal 9 h, innerhalb von 24 h | Art. 8 Abs. 1 und 2 |
+| Wöchentliche Ruhezeit | spätestens nach sechs 24-h-Zeiträumen (144 h) | Art. 8 Abs. 6 |
+| Arbeitszeit ohne Pause | 6 h; Pause 30 min (> 6 h) bzw. 45 min (> 9 h) in Abschnitten ≥ 15 min | ArbZG § 4 |
+| Tagesarbeitszeit | 10 h | ArbZG § 3 |
+| Wochenarbeitszeit | 60 h | ArbZG § 21a Abs. 4 |
+
+Vereinfachungen: Als tägliche Ruhezeit zählt jeder zusammenhängende Ruhe- oder Pausenblock ≥ 9 h; die aufgeteilte Ruhezeit (3 h + 9 h, Art. 4 lit. g) und reduzierte wöchentliche Ruhezeiten werden nicht erkannt. Die Zeit vor Beginn des Protokolls gilt als Ruhe. Eine Tätigkeit ohne Folgeeintrag gilt nach 15 h als unbekannt. Bereitschaft zählt weder als Arbeit noch als Pause. Fährzeiten, Ausnahmen nach Art. 12 und Mehrfahrerbetrieb sind nicht abgebildet. GPS-Positionen fließen nicht in die Bewertung ein. Die Anzeige ist ein Planungs- und Erinnerungshilfsmittel, **kein rechtsverbindlicher Nachweis** **[rechtliche Prüfung erforderlich]**.
 
 ## 8. Schnittstellen
 
@@ -263,7 +283,8 @@ Alle Endpunkte liegen unter `/api/tms` und verlangen – außer `auth/config`, `
 | Stammdaten | `POST/PUT/DELETE customers`, `depots`, `vehicles`, `drivers`; Wartung, Abwesenheiten | `masterdata` bzw. `customers` |
 | Control Tower | `POST incidents/{id}` (Status, Zuständigkeit, Notiz) | `incidents` |
 | Simulation (nur Demo) | `POST sim`, `POST demo/reset`, `POST sim/tours/{id}/scenario` | `simulation` |
-| Fahrer-App | `GET driver/tours`, `POST driver/tours/{id}/start\|position\|activity\|incident`, `POST driver/tours/{id}/stops/{stop}/arrive\|complete\|fail` | `driver_app` |
+| Fahrer-App | `GET driver/tours`, `POST driver/tours/{id}/start\|position\|positions\|activity\|incident`, `POST driver/tours/{id}/stops/{stop}/arrive\|complete\|fail`, `GET/POST driver/duty` | `driver_app` |
+| App-Verteilung | `GET app/info` (öffentlich) | – |
 | Verwaltung | `GET/PUT settings`, `GET/POST/PATCH users`, `GET audit` | `settings`, `users`, `audit` |
 
 Rechte je Rolle: Administrator alle; Disponent alle außer Einstellungen, Benutzer und Protokoll; Controlling Lesen, Finanzen, Kunden und Protokoll; Lesezugriff nur Lesen; Fahrer nur Fahrer-App und nur eigene Touren. Jede Antwort enthält `meta` mit `source`, `simulated`, `day`, `now`, Uhrstatus und Routingverfahren. Der Next.js-Proxy leitet alle Methoden auf `tms/…` weiter, reicht den `Authorization`-Header durch und prüft den Pfad gegen ein Muster ohne `..`.
@@ -286,7 +307,8 @@ Rechte je Rolle: Administrator alle; Disponent alle außer Einstellungen, Benutz
 
 1. Fahrstrecken sind geschätzt (Luftlinie × Umwegfaktor); für das TMS gibt es keine Straßengeometrie und keine Verkehrslage.
 2. In der Demo sind Positionen, Verspätungen und Ereignisse simuliert; im Betrieb stammen Positionen ausschließlich aus der Fahrer-App (keine Telematik-Anbindung).
-3. Lenkzeiten sind Schätzungen ohne Tachographendaten und ohne Sonderregeln (Verlängerung, geteilte Pause, Wochenruhezeit); sie sind kein Nachweis.
+3. Lenk- und Ruhezeiten beruhen auf Tätigkeitsangaben der Fahrer-App bzw. auf Schätzungen, nicht auf Fahrtenschreiberdaten; aufgeteilte tägliche Ruhezeit, reduzierte Wochenruhezeit und Ausnahmen sind nicht abgebildet (Abschnitt 7b). Sie sind kein Nachweis.
+8. Die Fahrer-App wurde im Browser mit Geräteemulation geprüft, nicht auf allen Android-Herstellervarianten; Energiesparfunktionen können die Hintergrundübertragung beenden. Die Tourkarte verbindet Stopps als Luftlinie (Reihenfolge, keine Straßengeometrie).
 4. Die Datenhaltung ist auf einen Prozess ausgelegt (Cloud Run mit höchstens einer Instanz). Für mehrere Instanzen ist eine transaktionale Datenbank erforderlich.
 5. Das Kostenmodell kennt keine Gemeinkosten, keine Zuschläge und keine Wartezeitvergütung.
 6. Nicht umgesetzt: API-Kostenmanagement (bewusst ausgenommen), Versand von Benachrichtigungen, PDF-Berichte, CO₂-Bilanzierung, englische Oberfläche, Anmeldung über einen Identitätsanbieter (OIDC).

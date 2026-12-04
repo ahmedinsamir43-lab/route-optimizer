@@ -3,37 +3,53 @@
 import {
   AlertTriangle,
   ArrowLeft,
-  Coffee,
+  Download,
   FlaskConical,
   Link2,
   Loader2,
   LocateFixed,
   LogIn,
+  ListOrdered,
   LogOut,
+  Map as MapIcon,
   MapPin,
   Navigation,
   PackageCheck,
   PackageX,
   Phone,
   Play,
+  RefreshCw,
   Satellite,
-  Timer,
   Truck,
+  WifiOff,
 } from "lucide-react";
 import Link from "next/link";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { ThemeToggle } from "@/components/ThemeToggle";
+import { DriverMap } from "@/components/tms/DriverMap";
+import { DutyPanel } from "@/components/tms/DutyPanel";
 import { Button, Field, Input, Select, Textarea } from "@/components/ui/Form";
 import { Dialog } from "@/components/ui/Overlay";
 import { Pill, SimulatedBadge } from "@/components/ui/Pill";
 import { EmptyState, ErrorState, Skeleton } from "@/components/ui/States";
 import { statusLabel } from "@/i18n";
-import { api, enc } from "@/lib/tms/api";
+import { enc } from "@/lib/tms/api";
 import { fmt } from "@/lib/tms/format";
-import { useAction, useResource } from "@/lib/tms/hooks";
-import { ACTIVITY, STOP_STATUS, joinAddress } from "@/lib/tms/labels";
+import { useCachedResource, useResource, useToast } from "@/lib/tms/hooks";
+import { STOP_STATUS, joinAddress } from "@/lib/tms/labels";
 import { BackgroundGeolocation, isNativeApp, useNativeApp } from "@/lib/tms/native";
+import { geoUrl, isAndroid, navigationUrl, routeUrl } from "@/lib/tms/navigation";
+import {
+  type PendingOp,
+  applyPending,
+  clearRejected,
+  configureOutbox,
+  flush,
+  queuePosition,
+  submit,
+  useOutbox,
+} from "@/lib/tms/outbox";
 import { useSession } from "@/lib/tms/session";
 import type { DriverRow, DriverStop, DriverTour, Meta } from "@/lib/tms/types";
 
@@ -58,12 +74,14 @@ function haversine(a: [number, number], b: [number, number]) {
   return 2 * R * Math.asin(Math.sqrt(s));
 }
 
-/** Standortübertragung: echtes GPS des Geräts oder Simulator (Demo). */
+/** Standortübertragung: echtes GPS des Geräts oder Simulator (Demo); über den Offline-Puffer. */
 function useTracking(tour: DriverTour | null, query: string, onSent: (msg: string) => void) {
   const [mode, setMode] = useState<"off" | "device" | "simulator">("off");
   const [last, setLast] = useState<string | null>(null);
+  const [position, setPosition] = useState<[number, number] | null>(null);
   const simPos = useRef<[number, number] | null>(null);
   const lastSent = useRef(0);
+  const lastShown = useRef(0);
   // Nach Tourende wird nichts mehr übertragen (Datensparsamkeit)
   const tourId =
     tour && !["completed", "cancelled", "aborted"].includes(tour.status) ? tour.id : undefined;
@@ -78,28 +96,33 @@ function useTracking(tour: DriverTour | null, query: string, onSent: (msg: strin
 
   useEffect(() => {
     if (mode === "off" || !tourId) return;
-    const send = async (
+    const path = `driver/tours/${tourId}/positions${query}`;
+    const handle = (
       lat: number,
       lng: number,
       source: "driver_app" | "simulator",
       accuracy?: number,
     ) => {
-      try {
-        const r = await api<{ stored: boolean; at: string }>(
-          "POST",
-          `driver/tours/${tourId}/position${query}`,
-          {
-            lat: Number(lat.toFixed(5)),
-            lng: Number(lng.toFixed(5)),
-            source,
-            accuracy_m: accuracy ?? null,
-          },
-        );
-        setLast(r.at);
-      } catch (e) {
-        onSent(e instanceof Error ? e.message : String(e));
-        setMode("off");
+      const now = Date.now();
+      if (now - lastShown.current >= 3_000) {
+        lastShown.current = now;
+        setPosition([lat, lng]);
       }
+      if (now - lastSent.current < POSITION_INTERVAL_MS) return;
+      lastSent.current = now;
+      const at = new Date(now).toISOString();
+      queuePosition(
+        tourId,
+        path,
+        {
+          lat: Number(lat.toFixed(5)),
+          lng: Number(lng.toFixed(5)),
+          accuracy_m: accuracy ?? null,
+          at,
+        },
+        source,
+      );
+      setLast(at);
     };
     if (mode === "device" && isNativeApp()) {
       // Android-App: Vordergrunddienst, Positionen auch bei gesperrtem Bildschirm
@@ -125,10 +148,7 @@ function useTracking(tour: DriverTour | null, query: string, onSent: (msg: strin
             return;
           }
           if (!loc) return;
-          const now = Date.now();
-          if (now - lastSent.current < POSITION_INTERVAL_MS) return;
-          lastSent.current = now;
-          void send(loc.latitude, loc.longitude, "driver_app", loc.accuracy);
+          handle(loc.latitude, loc.longitude, "driver_app", loc.accuracy);
         },
       ).then(
         (id) => {
@@ -148,12 +168,7 @@ function useTracking(tour: DriverTour | null, query: string, onSent: (msg: strin
     if (mode === "device") {
       if (!("geolocation" in navigator)) return;
       const id = navigator.geolocation.watchPosition(
-        (p) => {
-          const now = Date.now();
-          if (now - lastSent.current < POSITION_INTERVAL_MS) return;
-          lastSent.current = now;
-          void send(p.coords.latitude, p.coords.longitude, "driver_app", p.coords.accuracy);
-        },
+        (p) => handle(p.coords.latitude, p.coords.longitude, "driver_app", p.coords.accuracy),
         (err) => {
           onSent(`Standort nicht verfügbar: ${err.message}`);
           setMode("off");
@@ -173,7 +188,8 @@ function useTracking(tour: DriverTour | null, query: string, onSent: (msg: strin
         cur[1] + (target[1] - cur[1]) * f,
       ];
       simPos.current = next;
-      void send(next[0], next[1], "simulator");
+      lastSent.current = 0;
+      handle(next[0], next[1], "simulator");
     };
     tick();
     const id = window.setInterval(tick, 10_000);
@@ -182,7 +198,7 @@ function useTracking(tour: DriverTour | null, query: string, onSent: (msg: strin
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mode, tourId, query, simTarget]);
 
-  return { mode, setMode, last };
+  return { mode, setMode, last, position: mode === "off" ? null : position };
 }
 
 function StopCard({
@@ -211,7 +227,8 @@ function StopCard({
     stop.window_end && stop.eta && stop.eta > stop.window_end && stop.exec_status === "open";
   return (
     <li
-      className={`rounded-2xl border p-4 ${current ? "border-accent bg-accent-soft/30" : "border-line bg-surface"}`}
+      id={`stopp-${stop.id}`}
+      className={`scroll-mt-4 rounded-2xl border p-4 ${current ? "border-accent bg-accent-soft/30" : "border-line bg-surface"}`}
     >
       <div className="flex items-start gap-3">
         <div className="min-w-0 flex-1">
@@ -254,10 +271,10 @@ function StopCard({
           {stop.exec_note && <p className="mt-1 text-xs text-fg-subtle">{stop.exec_note}</p>}
         </div>
         <a
-          href={`https://www.openstreetmap.org/directions?to=${stop.lat}%2C${stop.lng}#map=15/${stop.lat}/${stop.lng}`}
+          href={navigationUrl(stop)}
           target="_blank"
           rel="noopener noreferrer"
-          aria-label="Ziel in Karte öffnen"
+          aria-label={`Navigation zu ${stop.customer ?? stop.name} starten`}
           className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-line text-fg-muted hover:bg-surface-2"
         >
           <Navigation className="h-4 w-4" aria-hidden />
@@ -350,20 +367,94 @@ function StopCard({
   );
 }
 
+/** Verbindungs- und Übertragungsstatus des Offline-Puffers. */
+function SyncBanner({ stale, updatedAt }: { stale: boolean; updatedAt: string | null }) {
+  const outbox = useOutbox();
+  const pending = outbox.items.reduce((n, i) => n + (i.kind === "positions" ? 0 : 1), 0);
+  const points = outbox.items.reduce(
+    (n, i) => n + (i.kind === "positions" ? i.points.length : 0),
+    0,
+  );
+  if (!pending && !points && !stale && !outbox.rejected.length && outbox.online) return null;
+  const offline = !outbox.online || stale;
+  return (
+    <div
+      role="status"
+      className={`flex flex-col gap-1 rounded-xl border px-3 py-2 text-xs ${offline ? "border-warn/40 bg-warn-soft text-warn-text" : "border-line bg-surface-2/60 text-fg-muted"}`}
+    >
+      <p className="flex items-center gap-1.5 font-medium">
+        {offline ? (
+          <WifiOff className="h-3.5 w-3.5" aria-hidden />
+        ) : (
+          <RefreshCw
+            className={`h-3.5 w-3.5 ${outbox.syncing ? "animate-spin" : ""}`}
+            aria-hidden
+          />
+        )}
+        {offline
+          ? "Keine Verbindung"
+          : pending > 0 || points > 0
+            ? "Übertragung läuft"
+            : "Hinweis zur Übertragung"}
+        {(pending > 0 || points > 0) &&
+          ` – ${[
+            pending ? `${pending} ${pending === 1 ? "Meldung" : "Meldungen"}` : "",
+            points ? `${points} ${points === 1 ? "Position" : "Positionen"}` : "",
+          ]
+            .filter(Boolean)
+            .join(" und ")} ${pending + points === 1 ? "wird" : "werden"} automatisch nachgesendet`}
+      </p>
+      {stale && updatedAt && (
+        <p>
+          Angezeigt: Stand {fmt.clock(updatedAt)}. Ihre Rückmeldungen sind auf dem Gerät
+          gespeichert.
+        </p>
+      )}
+      {(pending > 0 || points > 0) && (
+        <button
+          type="button"
+          onClick={() => void flush()}
+          className="self-start font-medium underline underline-offset-2"
+        >
+          Jetzt erneut senden
+        </button>
+      )}
+      {outbox.rejected.map((r) => (
+        <p key={r.at + r.label} className="text-bad-text">
+          Nicht übernommen ({r.label}): {r.message}
+        </p>
+      ))}
+      {outbox.rejected.length > 0 && (
+        <button
+          type="button"
+          onClick={clearRejected}
+          className="self-start text-[11px] underline underline-offset-2"
+        >
+          Hinweise ausblenden
+        </button>
+      )}
+    </div>
+  );
+}
+
 function TourView({
   tour,
   query,
   meta,
+  scope,
   onBack,
   reload,
 }: {
   tour: DriverTour;
   query: string;
   meta: Meta;
+  scope: string;
   onBack: () => void;
   reload: () => void;
 }) {
-  const { busy, run } = useAction();
+  const toast = useToast();
+  const [busy, setBusy] = useState<string | null>(null);
+  const [view, setView] = useState<"stops" | "map">("stops");
   const [dialog, setDialog] = useState<
     null | { kind: "complete" | "fail"; stop: DriverStop } | { kind: "incident" }
   >(null);
@@ -381,16 +472,40 @@ function TourView({
     (s) => s.kind === "delivery" && ["done", "failed", "transferred"].includes(s.exec_status),
   ).length;
   const total = tour.stops.filter((s) => s.kind === "delivery").length;
+  const remaining = tour.stops.filter((s) => s.exec_status === "open" && s.kind !== "depot_start");
+  const nextTarget = current && current.exec_status === "arrived" ? remaining[0] : current;
+  const fullRoute = routeUrl(remaining);
+  const android = isAndroid();
 
-  const call = async (key: string, path: string, body: unknown = {}, msg?: string) => {
-    const r = await run(
-      key,
-      () => api("POST", `driver/tours/${tour.id}/${path}${query}`, body),
-      msg,
-    );
-    if (r) reload();
-    return r;
+  const send = async (
+    key: string,
+    path: string,
+    body: Record<string, unknown>,
+    op: PendingOp,
+    label: string,
+    success?: string,
+  ) => {
+    setBusy(key);
+    const r = await submit(`driver/tours/${tour.id}/${path}${query}`, body, op, label);
+    setBusy(null);
+    if (r.status === "rejected") {
+      toast("bad", r.message);
+      reload();
+      return false;
+    }
+    if (r.status === "queued") toast("good", `${label}: offline gespeichert, wird nachgesendet`);
+    else if (success) toast("good", success);
+    reload();
+    return true;
   };
+
+  const selectStop = useCallback((id: string) => {
+    setView("stops");
+    window.setTimeout(
+      () => document.getElementById(`stopp-${id}`)?.scrollIntoView({ behavior: "smooth" }),
+      50,
+    );
+  }, []);
 
   return (
     <div className="flex flex-col gap-4">
@@ -455,47 +570,152 @@ function TourView({
             icon={Play}
             className="mt-4 h-12 w-full text-base"
             busy={busy === "start"}
-            onClick={() => call("start", "start", {}, "Tour gestartet")}
+            onClick={() =>
+              send(
+                "start",
+                "start",
+                {},
+                { type: "start", tourId: tour.id },
+                "Tourstart",
+                "Tour gestartet",
+              )
+            }
           >
             Tour starten
           </Button>
         )}
-        {started && !finished && (
-          <>
-            <p className="mt-4 mb-1.5 text-xs font-medium text-fg-muted">Aktuelle Tätigkeit</p>
-            <div className="grid grid-cols-4 gap-1.5">
-              {(["driving", "break", "unloading", "waiting"] as const).map((a) => (
-                <button
-                  key={a}
-                  type="button"
-                  disabled={busy !== null}
-                  onClick={() => call(`act-${a}`, "activity", { activity: a })}
-                  className={`flex flex-col items-center gap-1 rounded-xl border py-2 text-[11px] font-medium ${tour.activity === a ? "border-accent bg-accent-soft text-accent-text" : "border-line text-fg-muted hover:bg-surface-2"}`}
+
+        {started && !finished && nextTarget && (
+          <div className="mt-4 flex flex-col gap-2">
+            <p className="text-xs text-fg-muted">
+              Nächstes Ziel:{" "}
+              <strong className="text-fg">
+                {nextTarget.kind === "delivery"
+                  ? (nextTarget.customer ?? nextTarget.name)
+                  : nextTarget.name}
+              </strong>
+              , {joinAddress(nextTarget.address, nextTarget.city)}
+            </p>
+            <a
+              href={navigationUrl(nextTarget)}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex h-12 items-center justify-center gap-2 rounded-xl bg-accent px-4 text-base font-semibold text-white shadow-card hover:bg-accent/90"
+            >
+              <Navigation className="h-5 w-5" aria-hidden /> Navigation starten
+            </a>
+            <div className="flex flex-wrap justify-center gap-x-4 gap-y-1 text-xs">
+              {android && (
+                <a
+                  href={geoUrl(nextTarget)}
+                  className="text-accent-text underline-offset-2 hover:underline"
                 >
-                  {a === "break" ? (
-                    <Coffee className="h-4 w-4" aria-hidden />
-                  ) : a === "driving" ? (
-                    <Truck className="h-4 w-4" aria-hidden />
-                  ) : a === "unloading" ? (
-                    <PackageCheck className="h-4 w-4" aria-hidden />
-                  ) : (
-                    <Timer className="h-4 w-4" aria-hidden />
-                  )}
-                  {ACTIVITY[a]}
-                </button>
-              ))}
+                  Andere Navi-App wählen
+                </a>
+              )}
+              {fullRoute && remaining.length > 1 && (
+                <a
+                  href={fullRoute}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-accent-text underline-offset-2 hover:underline"
+                >
+                  Restroute ({Math.min(10, remaining.length)} Ziele) in Google Maps
+                </a>
+              )}
             </div>
-            <p className="mt-3 text-xs text-fg-muted">
-              Lenkzeit bis zur Pause ca.{" "}
-              <strong className="text-fg">{fmt.minutes(tour.remaining_drive_block_minutes)}</strong>
-              , Tageslenkzeit Rest ca. {fmt.minutes(tour.remaining_drive_day_minutes)}.
-            </p>
-            <p className="text-[10px] text-fg-subtle">
-              Schätzung – maßgeblich ist der Fahrtenschreiber (Tachograph).
-            </p>
-          </>
+          </div>
         )}
       </section>
+
+      <SyncBanner stale={false} updatedAt={null} />
+
+      {notice && (
+        <p
+          role="alert"
+          className="rounded-xl border border-warn/40 bg-warn-soft px-3 py-2 text-xs text-warn-text"
+        >
+          {notice}
+        </p>
+      )}
+
+      <div className="grid grid-cols-2 gap-1 rounded-xl bg-surface-2/70 p-1" role="tablist">
+        {(
+          [
+            ["stops", "Stopps", ListOrdered],
+            ["map", "Karte", MapIcon],
+          ] as const
+        ).map(([v, label, Icon]) => (
+          <button
+            key={v}
+            type="button"
+            role="tab"
+            aria-selected={view === v}
+            onClick={() => setView(v)}
+            className={`inline-flex h-9 items-center justify-center gap-1.5 rounded-lg text-sm font-medium ${view === v ? "bg-surface text-fg shadow-card" : "text-fg-muted"}`}
+          >
+            <Icon className="h-4 w-4" aria-hidden /> {label}
+          </button>
+        ))}
+      </div>
+
+      {view === "map" ? (
+        <DriverMap
+          stops={tour.stops}
+          currentId={current?.id ?? null}
+          position={tracking.position}
+          onSelectStop={selectStop}
+        />
+      ) : (
+        <ol className="flex flex-col gap-2">
+          {tour.stops.map((s) => (
+            <StopCard
+              key={s.id || s.sequence}
+              stop={s}
+              current={current?.id === s.id}
+              canAct={started && !finished}
+              busy={busy}
+              onArrive={() =>
+                send(
+                  "arrive",
+                  `stops/${enc(s.id)}/arrive`,
+                  {},
+                  { type: "arrive", tourId: tour.id, stopId: s.id },
+                  "Ankunft",
+                  "Ankunft gemeldet",
+                )
+              }
+              onComplete={() => {
+                setPod("");
+                setText("");
+                setDialog({ kind: "complete", stop: s });
+              }}
+              onFail={() => {
+                setText("");
+                setDialog({ kind: "fail", stop: s });
+              }}
+              onDepart={() =>
+                send(
+                  "depart",
+                  `stops/${enc(s.id)}/complete`,
+                  {},
+                  { type: "complete", tourId: tour.id, stopId: s.id },
+                  s.kind === "depot_start"
+                    ? "Abfahrt"
+                    : s.kind === "depot_end"
+                      ? "Tourabschluss"
+                      : "Umladung",
+                  s.kind === "depot_start"
+                    ? "Abfahrt gemeldet"
+                    : s.kind === "depot_end"
+                      ? "Tour abgeschlossen"
+                      : "Erledigt gemeldet",
+                )
+              }
+            />
+          ))}
+        </ol>
+      )}
 
       {started && !finished && (
         <section className="flex flex-col gap-2 rounded-2xl border border-line bg-surface p-4">
@@ -513,8 +733,9 @@ function TourView({
               <button
                 key={m}
                 type="button"
+                aria-pressed={tracking.mode === m}
                 onClick={() => {
-                  if (m === "device" && !("geolocation" in navigator)) {
+                  if (m === "device" && !("geolocation" in navigator) && !native) {
                     setNotice("Dieses Gerät stellt keine Standortbestimmung bereit");
                     return;
                   }
@@ -532,10 +753,10 @@ function TourView({
               ? "Es werden keine Standortdaten übertragen."
               : tracking.mode === "device"
                 ? native
-                  ? "Standort wird während der Tour höchstens alle 30 s übertragen – auch bei gesperrtem Bildschirm (Benachrichtigung sichtbar)."
-                  : "Standort wird nur während der Tour und nur bei geöffneter App höchstens alle 30 s übertragen."
+                  ? "Standort wird während der Tour höchstens alle 30 s übertragen – auch bei gesperrtem Bildschirm (Benachrichtigung sichtbar). Ohne Netz werden Positionen gespeichert und nachgesendet."
+                  : "Standort wird nur während der Tour und nur bei geöffneter App höchstens alle 30 s übertragen. Für Übertragung bei gesperrtem Bildschirm die Android-App verwenden."
                 : "Simulierte Positionen auf dem Weg zum nächsten Stopp (als simuliert gekennzeichnet)."}
-            {tracking.last && ` Zuletzt gesendet ${fmt.clock(tracking.last)}.`}
+            {tracking.last && ` Zuletzt erfasst ${fmt.clock(tracking.last)}.`}
           </p>
           {tracking.mode !== "off" && (
             <LocateFixed
@@ -546,48 +767,7 @@ function TourView({
         </section>
       )}
 
-      {notice && (
-        <p
-          role="alert"
-          className="rounded-xl border border-warn/40 bg-warn-soft px-3 py-2 text-xs text-warn-text"
-        >
-          {notice}
-        </p>
-      )}
-
-      <ol className="flex flex-col gap-2">
-        {tour.stops.map((s) => (
-          <StopCard
-            key={s.id || s.sequence}
-            stop={s}
-            current={current?.id === s.id}
-            canAct={started && !finished}
-            busy={busy}
-            onArrive={() => call("arrive", `stops/${enc(s.id)}/arrive`, {}, "Ankunft gemeldet")}
-            onComplete={() => {
-              setPod("");
-              setText("");
-              setDialog({ kind: "complete", stop: s });
-            }}
-            onFail={() => {
-              setText("");
-              setDialog({ kind: "fail", stop: s });
-            }}
-            onDepart={() =>
-              call(
-                "depart",
-                `stops/${enc(s.id)}/complete`,
-                {},
-                s.kind === "depot_start"
-                  ? "Abfahrt gemeldet"
-                  : s.kind === "depot_end"
-                    ? "Tour abgeschlossen"
-                    : "Erledigt gemeldet",
-              )
-            }
-          />
-        ))}
-      </ol>
+      <DutyPanel query={query} cacheKey={`tms-cache:duty:${scope}`} />
 
       {started && !finished && (
         <Button
@@ -623,29 +803,35 @@ function TourView({
               }
               onClick={async () => {
                 if (!dialog) return;
-                let r;
+                let ok;
                 if (dialog.kind === "complete")
-                  r = await call(
+                  ok = await send(
                     "dialog",
                     `stops/${enc(dialog.stop.id)}/complete`,
                     { pod_name: pod || null, note: text || null },
+                    { type: "complete", tourId: tour.id, stopId: dialog.stop.id, pod: pod || null },
+                    "Zustellung",
                     "Zustellung bestätigt",
                   );
                 else if (dialog.kind === "fail")
-                  r = await call(
+                  ok = await send(
                     "dialog",
                     `stops/${enc(dialog.stop.id)}/fail`,
                     { reason: text },
+                    { type: "fail", tourId: tour.id, stopId: dialog.stop.id, reason: text },
+                    "Nicht zugestellt",
                     "Als nicht zugestellt gemeldet",
                   );
                 else
-                  r = await call(
+                  ok = await send(
                     "dialog",
                     "incident",
                     { kind: incidentKind, message: text },
+                    { type: "incident", tourId: tour.id, kind: incidentKind },
+                    "Meldung an die Disposition",
                     "Meldung an die Disposition gesendet",
                   );
-                if (r) setDialog(null);
+                if (ok) setDialog(null);
               }}
             >
               {dialog?.kind === "complete" ? "Bestätigen" : "Senden"}
@@ -801,9 +987,26 @@ function DriverStart({ initialError }: { initialError?: string | null }) {
   );
 }
 
+/** Hinweis im Browser: Android-App für GPS bei gesperrtem Bildschirm und Offline-Betrieb. */
+function InstallHint() {
+  return (
+    <Link
+      href="/fahrer-app/installieren"
+      className="flex items-center gap-3 rounded-2xl border border-dashed border-line-strong p-3 text-xs text-fg-muted hover:bg-surface-2"
+    >
+      <Download className="h-5 w-5 shrink-0 text-accent-text" aria-hidden />
+      <span>
+        <strong className="block text-fg">Android-App installieren</strong>
+        Standortübertragung auch bei gesperrtem Bildschirm, Start ohne Browser.
+      </span>
+    </Link>
+  );
+}
+
 /** Fahrer-App: Touren des Fahrers, Stoppabwicklung, Tätigkeit, Standort, Meldungen. */
 export function DriverApp() {
   const { principal, ready, error, retry, can, loginDemo, logout, redeemCode } = useSession();
+  const native = useNativeApp();
   const [codeError, setCodeError] = useState<string | null>(null);
   const [redeeming, setRedeeming] = useState(false);
   const handled = useRef(false);
@@ -835,13 +1038,35 @@ export function DriverApp() {
   const drivers = useResource<{ drivers: DriverRow[] }>(allowed && !isDriver ? "drivers" : null);
   const query = isDriver ? "" : driverId ? `?driver_id=${enc(driverId)}` : "";
   const path = allowed && (isDriver || driverId) ? `driver/tours${query}` : null;
-  const res = useResource<{
+  // Gerätespeicher je Arbeitsbereich und Fahrer (Offline-Puffer, zuletzt geladene Touren)
+  const scope =
+    principal && (isDriver || driverId)
+      ? `${principal.workspace}:${principal.sid ?? principal.user_id ?? ""}:${isDriver ? (principal.driver_id ?? "") : driverId}`
+      : null;
+  useEffect(() => {
+    configureOutbox(scope);
+  }, [scope]);
+  useEffect(() => {
+    // Offline-Start der Web-App (PWA); in der Android-App lädt die Hülle dieselbe Seite
+    if (process.env.NODE_ENV !== "production" || !("serviceWorker" in navigator)) return;
+    navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(() => undefined);
+  }, []);
+  const outbox = useOutbox();
+  const res = useCachedResource<{
     meta: Meta;
     driver: { id: string; name: string };
     tours: DriverTour[];
-  }>(path, 20_000);
-  const tours = useMemo(() => res.data?.tours ?? [], [res.data]);
+  }>(path, 20_000, scope ? `tms-cache:tours:${scope}` : null);
+  const tours = useMemo(
+    () => applyPending(res.data?.tours ?? [], outbox.items),
+    [res.data, outbox.items],
+  );
   const tour = tours.find((t) => t.id === tourId) ?? null;
+  const reloadTours = res.reload;
+  useEffect(() => {
+    // Nach erfolgreicher Übertragung bzw. wieder verfügbarer Verbindung neu laden
+    if (outbox.lastSync || outbox.online) reloadTours();
+  }, [outbox.lastSync, outbox.online, reloadTours]);
 
   return (
     <div className="mx-auto flex min-h-dvh w-full max-w-md flex-col gap-4 px-4 py-4">
@@ -915,7 +1140,7 @@ export function DriverApp() {
               )}
             </section>
           )}
-          {!path ? null : res.error ? (
+          {!path ? null : res.error && !res.data ? (
             <ErrorState message={res.error} onRetry={res.reload} />
           ) : !res.data ? (
             <div className="flex flex-col gap-2">
@@ -923,53 +1148,67 @@ export function DriverApp() {
               <Skeleton className="h-24" />
             </div>
           ) : tour ? (
-            <TourView
-              tour={tour}
-              query={query}
-              meta={res.data.meta}
-              onBack={() => setTourId(null)}
-              reload={res.reload}
-            />
-          ) : tours.length === 0 ? (
-            <EmptyState
-              title="Keine Touren"
-              hint="Freigegebene Touren der nächsten Tage erscheinen hier."
-            />
+            <>
+              {res.stale && <SyncBanner stale updatedAt={res.updatedAt} />}
+              <TourView
+                tour={tour}
+                query={query}
+                meta={res.data.meta}
+                scope={scope ?? ""}
+                onBack={() => setTourId(null)}
+                reload={res.reload}
+              />
+            </>
           ) : (
-            <ul className="flex flex-col gap-2">
-              {tours.map((t) => (
-                <li key={t.id}>
-                  <button
-                    type="button"
-                    onClick={() => setTourId(t.id)}
-                    className="flex w-full flex-col gap-1 rounded-2xl border border-line bg-surface p-4 text-left shadow-card hover:bg-surface-2"
-                  >
-                    <span className="flex items-center gap-2">
-                      <span className="text-sm font-semibold text-fg">{t.number}</span>
-                      <Pill
-                        tone={
-                          t.status === "completed"
-                            ? "good"
-                            : t.status === "aborted"
-                              ? "bad"
-                              : t.phase === "in_progress"
-                                ? "accent"
-                                : "idle"
-                        }
+            <>
+              <SyncBanner stale={res.stale} updatedAt={res.updatedAt} />
+              {tours.length === 0 ? (
+                <EmptyState
+                  title="Keine Touren"
+                  hint="Freigegebene Touren von heute und den nächsten zwei Tagen erscheinen hier."
+                />
+              ) : (
+                <ul className="flex flex-col gap-2">
+                  {tours.map((t) => (
+                    <li key={t.id}>
+                      <button
+                        type="button"
+                        onClick={() => setTourId(t.id)}
+                        className="flex w-full flex-col gap-1 rounded-2xl border border-line bg-surface p-4 text-left shadow-card hover:bg-surface-2"
                       >
-                        {statusLabel("tour", t.phase === "in_progress" ? "in_progress" : t.status)}
-                      </Pill>
-                    </span>
-                    <span className="text-xs text-fg-muted tabular-nums">
-                      {fmt.dateTime(t.planned_start)}–{fmt.clock(t.planned_end)} ·{" "}
-                      {t.stops.filter((s) => s.kind === "delivery").length} Stopps ·{" "}
-                      {t.vehicle?.plate}
-                    </span>
-                  </button>
-                </li>
-              ))}
-            </ul>
+                        <span className="flex items-center gap-2">
+                          <span className="text-sm font-semibold text-fg">{t.number}</span>
+                          <Pill
+                            tone={
+                              t.status === "completed"
+                                ? "good"
+                                : t.status === "aborted"
+                                  ? "bad"
+                                  : t.phase === "in_progress"
+                                    ? "accent"
+                                    : "idle"
+                            }
+                          >
+                            {statusLabel(
+                              "tour",
+                              t.phase === "in_progress" ? "in_progress" : t.status,
+                            )}
+                          </Pill>
+                        </span>
+                        <span className="text-xs text-fg-muted tabular-nums">
+                          {fmt.dateTime(t.planned_start)}–{fmt.clock(t.planned_end)} ·{" "}
+                          {t.stops.filter((s) => s.kind === "delivery").length} Stopps ·{" "}
+                          {t.vehicle?.plate}
+                        </span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              <DutyPanel query={query} cacheKey={scope ? `tms-cache:duty:${scope}` : null} />
+            </>
           )}
+          {!native && <InstallHint />}
         </>
       )}
       <p className="mt-auto pt-6 text-center text-[10px] text-fg-subtle">

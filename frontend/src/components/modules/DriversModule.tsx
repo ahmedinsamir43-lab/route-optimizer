@@ -19,6 +19,7 @@ import {
   Select,
   Textarea,
 } from "@/components/ui/Form";
+import { DutyPanel } from "@/components/tms/DutyPanel";
 import { Dialog, Drawer } from "@/components/ui/Overlay";
 import { Pill, SimulatedBadge } from "@/components/ui/Pill";
 import { EmptyState, ErrorState, Skeleton } from "@/components/ui/States";
@@ -463,11 +464,20 @@ export function DriversModule() {
                 },
                 {
                   key: "lenk",
-                  label: "Lenkzeit Rest (Schätzung)",
+                  label: "Tageslenkzeit Rest",
                   align: "right",
                   render: (d) => (
-                    <span title="Schätzung aus Planung und Verlauf – keine Tachographendaten">
+                    <span
+                      title={
+                        d.drive_time_source === "protocol"
+                          ? "Aus dem Tätigkeitsprotokoll der Fahrer-App – keine Tachographendaten"
+                          : "Schätzung aus Planung und Verlauf – keine Tachographendaten"
+                      }
+                      className={d.duty_violations?.length ? "font-medium text-bad-text" : ""}
+                    >
+                      {d.drive_time_source === "protocol" ? "" : "ca. "}
                       {fmt.minutes(d.remaining_drive_day_minutes)}
+                      {d.duty_violations?.length ? " · Verstoß" : ""}
                     </span>
                   ),
                 },
@@ -476,9 +486,9 @@ export function DriversModule() {
             />
           )}
           <p className="border-t border-line px-4 py-2 text-[11px] text-fg-subtle">
-            Lenkzeiten sind aus Planung und gemeldetem Verlauf geschätzt (Bezug: Art. 6–7 VO (EG)
-            561/2006). Sie ersetzen keine Tachographendaten und sind kein rechtsverbindlicher
-            Nachweis.
+            Lenkzeiten stammen aus dem Tätigkeitsprotokoll der Fahrer-App bzw. sind, wenn keines
+            vorliegt, aus Planung und Verlauf geschätzt („ca.“; Bezug: Art. 6–8 VO (EG) 561/2006).
+            Sie ersetzen keine Tachographendaten und sind kein rechtsverbindlicher Nachweis.
           </p>
         </Card>
       </div>
@@ -517,7 +527,10 @@ export function DriversModule() {
                 <dd className="text-fg">{plate(current.vehicle_id)}</dd>
               </div>
               <div>
-                <dt className="text-fg-subtle">Gelenkt heute (Schätzung)</dt>
+                <dt className="text-fg-subtle">
+                  Gelenkt heute
+                  {current.drive_time_source === "protocol" ? " (Protokoll)" : " (Schätzung)"}
+                </dt>
                 <dd className="text-fg">{fmt.minutes(current.driven_minutes)}</dd>
               </div>
               <div>
@@ -559,6 +572,14 @@ export function DriversModule() {
                   Löschen
                 </Button>
               </div>
+            )}
+            {can("driver_app") && (
+              <DutyPanel
+                key={current.id}
+                query={`?driver_id=${encodeURIComponent(current.id)}`}
+                cacheKey={null}
+                readOnly
+              />
             )}
             <section>
               <h3 className="mb-2 text-xs font-semibold tracking-wide text-fg-subtle uppercase">

@@ -7,12 +7,15 @@ import secrets
 from datetime import datetime, timedelta
 
 from ..timeplan import LOCAL_TZ
+from . import duty
 from .auth import hash_password
 from .commands import TmsError, _get, _store_tour, _transition, is_started
 from .dataset import Dataset
 from .demo import local_dt
 from .domain import (
     ACTIVE_TOUR_STATUSES,
+    RELEASED_STATUSES,
+    DutyEntry,
     Incident,
     IncidentNote,
     OrderStatus,
@@ -192,18 +195,27 @@ def _trim_incidents(s: Snapshot) -> None:
 # =========================================================================== Fahrer-App
 
 
+UPCOMING_DAYS = 2
+MAX_OFFLINE_HOURS = 24  # ältere Rückmeldungen aus dem Offline-Puffer werden begrenzt
+DUTY_DEMO_DAYS = 15
+
+
 def driver_tours(s: Snapshot, driver_id: str) -> list[Tour]:
+    """Touren des Fahrers: heute, laufende der Vortage, freigegebene der nächsten Tage."""
     ds = s.dataset
-    return sorted(
-        (
-            t
-            for t in ds.tours.values()
-            if t.driver_id == driver_id
-            and t.status not in (TourStatus.DRAFT, TourStatus.CANCELLED)
-            and t.service_date == ds.day
-        ),
-        key=lambda t: t.planned_start,
-    )
+    today = ds.day
+
+    def visible(t: Tour) -> bool:
+        if t.driver_id != driver_id or t.status in (TourStatus.DRAFT, TourStatus.CANCELLED):
+            return False
+        day = t.service_date
+        if day == today:
+            return True
+        if day < today:
+            return t.status == TourStatus.IN_PROGRESS
+        return day <= today + timedelta(days=UPCOMING_DAYS) and t.status in RELEASED_STATUSES
+
+    return sorted((t for t in ds.tours.values() if visible(t)), key=lambda t: t.planned_start)
 
 
 def _driver_tour(s: Snapshot, tour_id: str, driver_id: str | None) -> Tour:
@@ -212,12 +224,63 @@ def _driver_tour(s: Snapshot, tour_id: str, driver_id: str | None) -> Tour:
         raise TmsError("Tour ist einem anderen Fahrer zugeordnet", 403)
     if tour.status in (TourStatus.DRAFT, TourStatus.CANCELLED):
         raise TmsError("Tour ist nicht freigegeben", 409)
-    # Arbeitskopie: wird erst nach erfolgreicher Aktion übernommen (_store_tour)
+    # Arbeitskopie: wird erst nach erfolgreicher Aktion übernommen (_save)
     tour = tour.model_copy(deep=True)
     if tour.execution.mode == "simulated":
         # Demo: ab der ersten Rückmeldung gelten die Meldungen statt der Simulation
         take_over(tour, s.now, s.config)
     return tour
+
+
+def _tour_floor(tour: Tour) -> datetime | None:
+    times = [tour.execution.started_at] + [
+        t for st in tour.stops for t in (st.actual_arrival, st.actual_departure)
+    ]
+    known = [t for t in times if t is not None]
+    return max(known) if known else None
+
+
+def event_time(s: Snapshot, at: datetime | None, tour: Tour | None = None) -> datetime:
+    """Zeitpunkt einer Fahrerrückmeldung.
+
+    Im Betrieb gilt der Zeitstempel des Geräts (Offline-Puffer: Meldungen werden nach einem
+    Funkloch nachgesendet), begrenzt auf [jetzt - 24 h, jetzt] und nicht vor dem letzten
+    Ereignis der Tour. In der Demo läuft die Simulationsuhr; dort gilt immer deren Zeit.
+    """
+    if at is None or isinstance(s.clock, SimClock):
+        t = s.now
+    else:
+        if at.tzinfo is None:
+            at = at.replace(tzinfo=LOCAL_TZ)
+        t = min(s.now, max(s.now - timedelta(hours=MAX_OFFLINE_HOURS), at))
+    if tour is not None:
+        floor = _tour_floor(tour)
+        if floor is not None and t < floor:
+            t = min(s.now, floor)
+    return t
+
+
+def _save(s: Snapshot, tour: Tour) -> None:
+    """Arbeitskopie übernehmen; bei der Übernahme einer Demo-Tour den simulierten
+    Tätigkeitsverlauf bis jetzt in das Protokoll des Fahrers schreiben."""
+    original = s.dataset.tours.get(tour.id)
+    if (
+        original is not None
+        and original.execution.mode == "simulated"
+        and tour.execution.mode == "reported"
+    ):
+        driver = s.dataset.drivers.get(tour.driver_id or "")
+        if driver is not None:
+            for e in duty.tour_entries(original, s.now):
+                duty.record(driver, e.at, e.activity, "simulated", tour.id)
+            s.mark("drivers", driver)
+    _store_tour(s, tour)
+
+
+def _duty(s: Snapshot, tour: Tour, at: datetime, activity: str) -> None:
+    driver = s.dataset.drivers.get(tour.driver_id or "")
+    if driver is not None and duty.record(driver, at, activity, "tour", tour.id):
+        s.mark("drivers", driver)
 
 
 def _run(fn, *args):  # type: ignore[no-untyped-def]  # noqa: ANN001, ANN202
@@ -227,40 +290,48 @@ def _run(fn, *args):  # type: ignore[no-untyped-def]  # noqa: ANN001, ANN202
         raise TmsError(str(exc), 409) from exc
 
 
-def _sync_orders_on_start(s: Snapshot, tour: Tour) -> None:
+def _sync_orders_on_start(s: Snapshot, tour: Tour, at: datetime) -> None:
     for st in tour.stops:
         order = s.dataset.orders.get(st.order_id or "")
         if order is None:
             continue
         if order.status == OrderStatus.ASSIGNED:
-            _transition(order, OrderStatus.PICKUP, s.now, f"Verladung Tour {tour.number}")
+            _transition(order, OrderStatus.PICKUP, at, f"Verladung Tour {tour.number}")
             s.mark("orders", order)
 
 
-def _sync_orders_departed(s: Snapshot, tour: Tour) -> None:
+def _sync_orders_departed(s: Snapshot, tour: Tour, at: datetime) -> None:
     for st in tour.stops:
         order = s.dataset.orders.get(st.order_id or "")
         if order is not None and order.status == OrderStatus.PICKUP:
-            _transition(order, OrderStatus.IN_TRANSIT, s.now, "unterwegs")
+            _transition(order, OrderStatus.IN_TRANSIT, at, "unterwegs")
             s.mark("orders", order)
 
 
-def driver_start(s: Snapshot, tour_id: str, driver_id: str | None) -> Tour:
+def driver_start(
+    s: Snapshot, tour_id: str, driver_id: str | None, at: datetime | None = None
+) -> Tour:
     tour = _driver_tour(s, tour_id, driver_id)
-    _run(start_tour, tour, s.now)
-    _sync_orders_on_start(s, tour)
+    t = event_time(s, at, tour)
+    _run(start_tour, tour, t)
+    _sync_orders_on_start(s, tour, t)
     vehicle = s.dataset.vehicles.get(tour.vehicle_id or "")
     if vehicle is not None and vehicle.availability == VehicleAvailability.AVAILABLE:
         vehicle.availability = VehicleAvailability.IN_USE
         s.mark("vehicles", vehicle)
-    _store_tour(s, tour)
+    _save(s, tour)
+    _duty(s, tour, t, "work")  # Beladen, Abfahrtskontrolle
     return tour
 
 
-def driver_arrive(s: Snapshot, tour_id: str, stop_id: str, driver_id: str | None) -> Tour:
+def driver_arrive(
+    s: Snapshot, tour_id: str, stop_id: str, driver_id: str | None, at: datetime | None = None
+) -> Tour:
     tour = _driver_tour(s, tour_id, driver_id)
-    _run(arrive, tour, stop_id, s.now)
-    _store_tour(s, tour)
+    t = event_time(s, at, tour)
+    _run(arrive, tour, stop_id, t)
+    _save(s, tour)
+    _duty(s, tour, t, "work")  # Entladen
     return tour
 
 
@@ -271,72 +342,201 @@ def driver_complete(
     driver_id: str | None,
     pod: str | None,
     note: str | None,
+    at: datetime | None = None,
 ) -> Tour:
     tour = _driver_tour(s, tour_id, driver_id)
-    stop = _run(complete, tour, stop_id, s.now, pod, note)
+    t = event_time(s, at, tour)
+    stop = _run(complete, tour, stop_id, t, pod, note)
     if stop.kind == "depot_start":
-        _sync_orders_departed(s, tour)
+        _sync_orders_departed(s, tour, t)
     order = s.dataset.orders.get(stop.order_id or "")
     if order is not None:
         if order.status == OrderStatus.PICKUP:
-            _transition(order, OrderStatus.IN_TRANSIT, s.now, "unterwegs")
-        sync_order_status(order, stop, s.now, tour.number)
+            _transition(order, OrderStatus.IN_TRANSIT, t, "unterwegs")
+        sync_order_status(order, stop, t, tour.number)
         s.mark("orders", order)
     if tour.status == TourStatus.COMPLETED:
         vehicle = s.dataset.vehicles.get(tour.vehicle_id or "")
         if vehicle is not None and vehicle.availability == VehicleAvailability.IN_USE:
             vehicle.availability = VehicleAvailability.AVAILABLE
             s.mark("vehicles", vehicle)
-    _store_tour(s, tour)
+    _save(s, tour)
+    # Abfahrt bzw. Weiterfahrt; nach Tourabschluss beginnt die Ruhezeit (änderbar in der App)
+    _duty(s, tour, t, "rest" if tour.status == TourStatus.COMPLETED else "driving")
     return tour
 
 
 def driver_fail(
-    s: Snapshot, tour_id: str, stop_id: str, driver_id: str | None, reason: str
+    s: Snapshot,
+    tour_id: str,
+    stop_id: str,
+    driver_id: str | None,
+    reason: str,
+    at: datetime | None = None,
 ) -> Tour:
     tour = _driver_tour(s, tour_id, driver_id)
-    stop = _run(fail, tour, stop_id, s.now, reason)
+    t = event_time(s, at, tour)
+    stop = _run(fail, tour, stop_id, t, reason)
     order = s.dataset.orders.get(stop.order_id or "")
     if order is not None:
         if order.status == OrderStatus.PICKUP:
-            _transition(order, OrderStatus.IN_TRANSIT, s.now, "unterwegs")
-        sync_order_status(order, stop, s.now, tour.number)
+            _transition(order, OrderStatus.IN_TRANSIT, t, "unterwegs")
+        sync_order_status(order, stop, t, tour.number)
         s.mark("orders", order)
-    _store_tour(s, tour)
+    _save(s, tour)
+    _duty(s, tour, t, "driving")
     return tour
 
 
-def driver_position(
-    s: Snapshot, tour_id: str, driver_id: str | None, lat: float, lng: float, source: str
+def driver_positions(
+    s: Snapshot,
+    tour_id: str,
+    driver_id: str | None,
+    points: list[tuple[float, float, datetime | None]],
+    source: str,
 ) -> bool:
+    """Positionsmeldungen (einzeln oder aus dem Offline-Puffer nachgesendet) speichern."""
     tour = _get(s.dataset.tours, tour_id, "Tour")
     if driver_id is not None and tour.driver_id != driver_id:
         raise TmsError("Tour ist einem anderen Fahrer zugeordnet", 403)
+    if (
+        tour.execution.mode == "simulated"
+        and isinstance(s.clock, SimClock)
+        and evaluate_tour(tour, s.now, s.config).phase == "in_progress"
+    ):
+        # Demo: Mit eingeschaltetem GPS übernimmt der Fahrer die laufende simulierte Tour
+        tour = _driver_tour(s, tour_id, driver_id)
+        _save(s, tour)
     if tour.execution.mode != "reported":
         raise TmsError("Positionsmeldungen erst nach Tourstart in der Fahrer-App", 409)
-    if tour.status not in (TourStatus.IN_PROGRESS, TourStatus.ABORTED):
+    ex = tour.execution
+    end = ex.completed_at or ex.aborted_at
+    persist = False
+    accepted = 0
+    for lat, lng, at in points:
+        t = event_time(s, at)
+        if ex.started_at is not None and t < ex.started_at:
+            continue
+        if tour.status not in (TourStatus.IN_PROGRESS, TourStatus.ABORTED) and (
+            end is None or t > end
+        ):
+            continue
+        persist = add_ping(tour, t, lat, lng, source) or persist
+        accepted += 1
+    if accepted == 0 and tour.status not in (TourStatus.IN_PROGRESS, TourStatus.ABORTED):
         raise TmsError("Tour ist nicht in Ausführung", 409)
-    persist = add_ping(tour, s.now, lat, lng, source)
-    if persist:
+    if persist or len(points) > 1:
         tour.rev += 1
         _store_tour(s, tour)
     return persist
 
 
-def driver_activity(s: Snapshot, tour_id: str, driver_id: str | None, activity: str) -> Tour:
+def driver_position(
+    s: Snapshot,
+    tour_id: str,
+    driver_id: str | None,
+    lat: float,
+    lng: float,
+    source: str,
+    at: datetime | None = None,
+) -> bool:
+    return driver_positions(s, tour_id, driver_id, [(lat, lng, at)], source)
+
+
+def driver_activity(
+    s: Snapshot, tour_id: str, driver_id: str | None, activity: str, at: datetime | None = None
+) -> Tour:
     tour = _driver_tour(s, tour_id, driver_id)
     if tour.status != TourStatus.IN_PROGRESS:
         raise TmsError("Tour ist nicht in Ausführung", 409)
-    set_activity(tour, s.now, activity)
-    _store_tour(s, tour)
+    t = event_time(s, at)
+    set_activity(tour, t, activity)
+    _save(s, tour)
+    _duty(s, tour, t, duty.FROM_TOUR_ACTIVITY[activity])
     return tour
 
 
+def _running_tour(s: Snapshot, driver_id: str) -> Tour | None:
+    return next(
+        (
+            t
+            for t in s.dataset.tours.values()
+            if t.driver_id == driver_id
+            and t.status == TourStatus.IN_PROGRESS
+            and t.execution.mode == "reported"
+        ),
+        None,
+    )
+
+
+def duty_set(s: Snapshot, driver_id: str, activity: str, at: datetime | None, source: str) -> None:
+    """Tätigkeit des Fahrers setzen (auch außerhalb einer Tour, z. B. Ruhezeit)."""
+    driver = _get(s.dataset.drivers, driver_id, "Fahrer")
+    t = event_time(s, at)
+    if duty.record(driver, t, activity, source):
+        s.mark("drivers", driver)
+    tour = _running_tour(s, driver_id)
+    if tour is None and isinstance(s.clock, SimClock):
+        # Demo: Wer während einer simulierten Tour selbst meldet, übernimmt die Tour
+        sim = next(
+            (
+                t
+                for t in driver_tours(s, driver_id)
+                if t.execution.mode == "simulated"
+                and evaluate_tour(t, s.now, s.config).phase == "in_progress"
+            ),
+            None,
+        )
+        if sim is not None:
+            tour = _driver_tour(s, sim.id, driver_id)
+            _save(s, tour)
+    if tour is not None:
+        tour_activity = duty.TOUR_ACTIVITY[activity]
+        if tour.execution.activity != tour_activity:
+            set_activity(tour, t, tour_activity)
+            _store_tour(s, tour)
+
+
+def duty_entries(s: Snapshot, driver_id: str) -> tuple[list[DutyEntry], bool]:
+    """Protokoll des Fahrers; in der Demo ergänzt um den simulierten Verlauf der Touren."""
+    ds = s.dataset
+    driver = _get(ds.drivers, driver_id, "Fahrer")
+    entries = list(driver.duty_log)
+    simulated = False
+    if isinstance(s.clock, SimClock):
+        since = s.now - timedelta(days=DUTY_DEMO_DAYS)
+        for t in [*ds.history_tours, *ds.tours.values()]:
+            if (
+                t.driver_id == driver_id
+                and t.execution.mode == "simulated"
+                and since <= t.planned_start <= s.now
+            ):
+                derived = duty.tour_entries(t, s.now)
+                entries.extend(derived)
+                simulated = simulated or bool(derived)
+    entries.sort(key=lambda e: e.at)
+    return entries, simulated
+
+
+def duty_view(s: Snapshot, driver_id: str) -> dict[str, object]:
+    entries, simulated = duty_entries(s, driver_id)
+    driver = s.dataset.drivers[driver_id]
+    result = duty.evaluate(entries, s.now)
+    result["driver"] = {"id": driver.id, "name": driver.name}
+    result["simulated"] = simulated
+    return result
+
+
 def driver_incident(
-    s: Snapshot, tour_id: str, driver_id: str | None, data: DriverIncidentIn, actor: Actor
+    s: Snapshot,
+    tour_id: str,
+    driver_id: str | None,
+    data: DriverIncidentIn,
+    actor: Actor,
 ) -> Incident:
     ds = s.dataset
     tour = _driver_tour(s, tour_id, driver_id)
+    t = event_time(s, data.at, tour)
     labels = {
         "breakdown": "Fahrzeugausfall (Fahrermeldung)",
         "delay": "Verzögerung (Fahrermeldung)",
@@ -347,12 +547,13 @@ def driver_incident(
     }
     critical = data.kind in ("breakdown", "accident")
     if data.kind == "breakdown" and tour.status == TourStatus.IN_PROGRESS:
-        abort(tour, s.now, "breakdown")
+        abort(tour, t, "breakdown")
         vehicle = ds.vehicles.get(tour.vehicle_id or "")
         if vehicle is not None:
             vehicle.availability = VehicleAvailability.BREAKDOWN
             s.mark("vehicles", vehicle)
-        _store_tour(s, tour)
+        _save(s, tour)
+        _duty(s, tour, t, "available")
     number = ds.next_number("incident")
     inc = Incident(
         id=f"R-{number:04d}",
@@ -364,9 +565,9 @@ def driver_incident(
         vehicle_id=tour.vehicle_id,
         driver_id=tour.driver_id,
         source="driver_report",
-        first_seen=s.now,
+        first_seen=t,
         updated_at=s.now,
-        notes=[IncidentNote(at=s.now, user=actor.user, text=data.message)],
+        notes=[IncidentNote(at=t, user=actor.user, text=data.message)],
     )
     ds.incidents[inc.id] = inc
     s.mark("incidents", inc)

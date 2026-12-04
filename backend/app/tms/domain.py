@@ -209,6 +209,15 @@ class Absence(BaseModel):
     reason: str
 
 
+class DutyEntry(BaseModel):
+    """Beginn einer Tätigkeit im Tätigkeitsprotokoll (gilt bis zum nächsten Eintrag)."""
+
+    at: datetime
+    activity: str  # driving | work | available | break | rest
+    source: str = "driver_app"  # driver_app | tour | dispatch | simulated
+    tour_id: str | None = None
+
+
 class Driver(BaseModel):
     id: str
     name: str
@@ -225,6 +234,7 @@ class Driver(BaseModel):
     absences: list[Absence] = Field(default_factory=list)
     active: bool = True
     notes: str | None = None
+    duty_log: list[DutyEntry] = Field(default_factory=list)  # Tätigkeitsprotokoll (35 Tage)
 
     def absence_on(self, day: date) -> Absence | None:
         return next((a for a in self.absences if a.start <= day <= a.end), None)

@@ -80,6 +80,16 @@ export const ACTIVITY: Record<string, string> = {
   waiting: "Wartezeit",
 };
 
+/** Tätigkeiten im Sinne des Fahrtenschreibers (Lenk- und Ruhezeiten) */
+export const DUTY_ACTIVITY: Record<string, string> = {
+  driving: "Lenken",
+  work: "Andere Arbeit",
+  available: "Bereitschaft",
+  break: "Pause",
+  rest: "Ruhezeit",
+  unknown: "Unbekannt",
+};
+
 export const AUDIT_ACTION: Record<string, string> = {
   create: "angelegt",
   update: "geändert",
@@ -109,6 +119,7 @@ export const AUDIT_ACTION: Record<string, string> = {
   password_change: "Passwort geändert",
   pair_device: "Fahrergerät-Kopplung erzeugt",
   device_login: "Anmeldung per Kopplungscode",
+  driver_duty: "Tätigkeit gemeldet",
 };
 
 export const ENTITY: Record<string, string> = {

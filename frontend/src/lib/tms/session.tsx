@@ -171,7 +171,8 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
           return;
         }
       }
-      if (!PUBLIC.includes(pathname)) await loginDemo("dispatcher");
+      if (!PUBLIC.some((p) => pathname === p || pathname.startsWith(`${p}/`)))
+        await loginDemo("dispatcher");
     };
     run()
       .catch((e: unknown) => {

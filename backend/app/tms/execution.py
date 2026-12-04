@@ -17,6 +17,7 @@ Lenkzeiten sind in allen Fällen Schätzungen (keine Tachographendaten).
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from datetime import datetime, timedelta
 
 from .config import TmsConfig
@@ -723,7 +724,12 @@ def add_ping(tour: Tour, at: datetime, lat: float, lng: float, source: str) -> b
     """Positionsmeldung speichern; Rückgabe: ob persistiert werden sollte (gedrosselt)."""
     pings = tour.execution.pings
     persist = not pings or _min(pings[-1].at, at) >= 1.0
-    pings.append(PositionPing(at=at, lat=lat, lng=lng, source=source))
+    ping = PositionPing(at=at, lat=lat, lng=lng, source=source)
+    if pings and at < pings[-1].at:
+        # nachgesendete Meldung (Offline-Puffer): zeitlich einsortieren
+        pings.insert(bisect_right([p.at for p in pings], at), ping)
+    else:
+        pings.append(ping)
     if len(pings) > MAX_PINGS:
         del pings[: len(pings) - MAX_PINGS]
     return persist

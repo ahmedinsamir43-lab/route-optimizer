@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
+from . import duty
 from .analytics import utilization
 from .dataset import Dataset
 from .domain import DriverStatus, LiveState, OrderStatus, Tour, TourStatus, VehicleAvailability
@@ -210,6 +211,21 @@ def driver_rows(
                 position = _pt(lv.position)
                 place = nearest(lv.position[0], lv.position[1], _PLACES)[0]
         driven = sum(x.driven_minutes for x in tours_today)
+        remaining_day = round(max(0.0, 540.0 - driven), 1)
+        remaining_block = (
+            lv.remaining_drive_block_minutes if lv and lv.phase != "planned" else 270.0
+        )
+        drive_source = "estimated"
+        duty_violations: list[str] = []
+        if d.duty_log:
+            # Tätigkeitsprotokoll der Fahrer-App vorhanden: Werte daraus statt Schätzung
+            ev = duty.evaluate(d.duty_log, now or ds.generated_at)
+            checks = {c["key"]: c for c in ev["checks"]}
+            remaining_day = checks["drive_day"]["remaining_minutes"]
+            remaining_block = checks["drive_block"]["remaining_minutes"]
+            driven = checks["drive_day"]["value_minutes"]
+            drive_source = "protocol"
+            duty_violations = list(ev["violations"])
         rows.append(
             {
                 "id": d.id,
@@ -246,12 +262,11 @@ def driver_rows(
                 "place": place,
                 "last_update": _iso(lv.last_update) if lv else None,
                 "connection": connection,
-                "remaining_drive_day_minutes": round(max(0.0, 540.0 - driven), 1),
-                "remaining_drive_block_minutes": (
-                    lv.remaining_drive_block_minutes if lv and lv.phase != "planned" else 270.0
-                ),
+                "remaining_drive_day_minutes": remaining_day,
+                "remaining_drive_block_minutes": remaining_block,
                 "driven_minutes": round(driven, 1),
-                "drive_time_source": "estimated",
+                "drive_time_source": drive_source,
+                "duty_violations": duty_violations,
                 "completed_tours_30d": d.completed_tours_30d,
                 "simulated": ds.simulated,
             }

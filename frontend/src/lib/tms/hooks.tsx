@@ -125,6 +125,82 @@ export function useResource<T>(path: string | null, intervalMs = 0): Resource<T>
   return { data: current, error, loading: current === null && error === null, reload };
 }
 
+export interface CachedResource<T> extends Resource<T> {
+  /** Zeitpunkt der angezeigten Daten (ISO) */
+  updatedAt: string | null;
+  /** Daten stammen aus dem Gerätespeicher bzw. die letzte Aktualisierung ist fehlgeschlagen */
+  stale: boolean;
+}
+
+function readCache<T>(key: string | null): { at: string; data: T } | null {
+  if (!key || typeof window === "undefined") return null;
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? (JSON.parse(raw) as { at: string; data: T }) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Wie ``useResource``, zusätzlich mit Zwischenspeicher im Gerät (Fahrer-App): Bei
+ * fehlender Verbindung bleiben die zuletzt geladenen Daten sichtbar.
+ */
+export function useCachedResource<T>(
+  path: string | null,
+  intervalMs: number,
+  cacheKey: string | null,
+): CachedResource<T> {
+  const { session } = useSession();
+  const token = session?.token;
+  const [loaded, setLoaded] = useState<{ path: string; data: T; at: string } | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [tick, setTick] = useState(0);
+  const cached = useMemo(() => readCache<T>(cacheKey), [cacheKey]);
+
+  useEffect(() => {
+    if (!path || !token) return;
+    let cancelled = false;
+    const load = () =>
+      api<T>("GET", path)
+        .then((d) => {
+          if (cancelled) return;
+          const at = new Date().toISOString();
+          setLoaded({ path, data: d, at });
+          setError(null);
+          if (cacheKey) {
+            try {
+              localStorage.setItem(cacheKey, JSON.stringify({ at, data: d }));
+            } catch {
+              /* Speicher nicht verfügbar */
+            }
+          }
+        })
+        .catch((e: unknown) => {
+          if (!cancelled) setError(e instanceof Error ? e.message : String(e));
+        });
+    void load();
+    const id = intervalMs ? window.setInterval(load, intervalMs) : 0;
+    return () => {
+      cancelled = true;
+      if (id) window.clearInterval(id);
+    };
+  }, [path, token, tick, intervalMs, cacheKey]);
+
+  const reload = useCallback(() => setTick((v) => v + 1), []);
+  const fresh = loaded && loaded.path === path ? loaded : null;
+  const data = fresh?.data ?? (path ? (cached?.data ?? null) : null);
+  const updatedAt = fresh?.at ?? (path ? (cached?.at ?? null) : null);
+  return {
+    data,
+    error,
+    loading: data === null && error === null,
+    reload,
+    updatedAt,
+    stale: data !== null && (fresh === null || error !== null),
+  };
+}
+
 /**
  * Schreibende Aktion mit Ladezustand und Rückmeldung (Erfolg/Fehler als Meldung).
  */

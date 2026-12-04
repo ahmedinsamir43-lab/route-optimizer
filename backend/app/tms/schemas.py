@@ -177,27 +177,49 @@ class ScenarioIn(Strict):
     minutes: float | None = Field(None, ge=1, le=240)
 
 
-class StopCompleteIn(Strict):
+class DriverEventIn(Strict):
+    """Zeitpunkt der Rückmeldung auf dem Gerät (Offline-Puffer); fehlt er, gilt die Serverzeit."""
+
+    at: datetime | None = None
+
+
+class StopCompleteIn(DriverEventIn):
     pod_name: str | None = Field(None, max_length=80)
     note: str | None = Field(None, max_length=300)
 
 
-class StopFailIn(Strict):
+class StopFailIn(DriverEventIn):
     reason: str = Field(min_length=2, max_length=300)
 
 
-class PositionIn(Strict):
+class PositionIn(DriverEventIn):
     lat: float = Field(ge=-90, le=90)
     lng: float = Field(ge=-180, le=180)
     accuracy_m: float | None = Field(None, ge=0)
     source: Literal["driver_app", "simulator", "telematics"] = "driver_app"
 
 
-class ActivityIn(Strict):
+class PositionPointIn(Strict):
+    lat: float = Field(ge=-90, le=90)
+    lng: float = Field(ge=-180, le=180)
+    accuracy_m: float | None = Field(None, ge=0)
+    at: datetime | None = None
+
+
+class PositionBatchIn(Strict):
+    points: list[PositionPointIn] = Field(min_length=1, max_length=500)
+    source: Literal["driver_app", "simulator", "telematics"] = "driver_app"
+
+
+class ActivityIn(DriverEventIn):
     activity: Literal["driving", "break", "unloading", "waiting"]
 
 
-class DriverIncidentIn(Strict):
+class DutyIn(DriverEventIn):
+    activity: Literal["driving", "work", "available", "break", "rest"]
+
+
+class DriverIncidentIn(DriverEventIn):
     kind: Literal["breakdown", "delay", "access", "damage", "accident", "other"]
     message: str = Field(min_length=2, max_length=500)
 

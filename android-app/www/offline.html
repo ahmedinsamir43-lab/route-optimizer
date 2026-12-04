@@ -23,5 +23,11 @@
         Erneut versuchen
       </button>
     </main>
+    <script>
+      // automatisch erneut versuchen, sobald wieder eine Verbindung besteht
+      function retry() { history.back(); setTimeout(function () { location.reload(); }, 300); }
+      window.addEventListener("online", retry);
+      setInterval(function () { if (navigator.onLine) retry(); }, 20000);
+    </script>
   </body>
 </html>

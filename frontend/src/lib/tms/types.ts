@@ -187,7 +187,8 @@ export interface DriverRow {
   remaining_drive_day_minutes: number;
   remaining_drive_block_minutes: number;
   driven_minutes: number;
-  drive_time_source: "estimated" | "tachograph";
+  drive_time_source: "estimated" | "protocol" | "tachograph";
+  duty_violations?: string[];
   completed_tours_30d: number;
   simulated: boolean;
   phone: string;
@@ -590,5 +591,55 @@ export interface DriverTour {
   breaks: { after_sequence: number; start: string; minutes: number }[];
   stops: DriverStop[];
   notes: string | null;
+  simulated: boolean;
+}
+
+export type DutyActivity = "driving" | "work" | "available" | "break" | "rest";
+
+export interface DutyCheck {
+  key: string;
+  label: string;
+  value_minutes: number;
+  limit_minutes: number;
+  remaining_minutes: number;
+  state: "ok" | "warn" | "violation";
+  basis: string;
+  hint: string;
+  due_at?: string | null;
+  break_minutes?: number;
+}
+
+export interface DutyStatus {
+  at: string;
+  activity: DutyActivity | "unknown" | null;
+  activity_label: string;
+  activity_since: string | null;
+  activity_source: string | null;
+  coverage_since: string | null;
+  in_daily_rest: boolean;
+  rest_running_minutes: number;
+  shift_start: string | null;
+  shift_start_assumed: boolean;
+  checks: DutyCheck[];
+  daily_rest: {
+    state: "ok" | "warn" | "violation";
+    last_minutes: number | null;
+    reduced_used: number;
+    reduced_allowed: boolean;
+    latest_start_reduced: string | null;
+    latest_start_regular: string | null;
+    basis: string;
+  };
+  weekly_rest: { last_end: string | null; latest_start: string | null; basis: string };
+  totals: { driving: number; work: number; available: number; breaks: number };
+  violations: string[];
+  timeline: {
+    start: string;
+    end: string;
+    activity: string;
+    minutes: number;
+    source: string;
+  }[];
+  driver: { id: string; name: string };
   simulated: boolean;
 }

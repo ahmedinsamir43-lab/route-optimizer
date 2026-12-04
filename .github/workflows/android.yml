@@ -1,7 +1,9 @@
 name: Android-App
 
 # Baut die Fahrer-App als APK (Debug-Signatur, zum direkten Installieren ohne Play Store).
-# Ergebnis: Artefakt „tms-fahrer-apk“ im jeweiligen Workflow-Lauf (Aufbewahrung 30 Tage).
+# Ergebnis: Artefakt „tms-fahrer-apk“ je Lauf; auf main zusätzlich das Release „fahrer-app“
+# mit festem Download-Link (QR-Code in der Disposition):
+# https://github.com/<owner>/<repo>/releases/download/fahrer-app/tms-fahrer.apk
 on:
   push:
     paths:
@@ -13,19 +15,32 @@ on:
         description: "Adresse der Webapp (leer = Standard aus capacitor.config.ts)"
         required: false
         default: ""
+      publish:
+        description: "Als Release „fahrer-app“ veröffentlichen (Download-Link im TMS)"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
-  contents: read
+  contents: write # Release „fahrer-app“ anlegen/aktualisieren
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   apk:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
-      # Optional: gleichbleibender Signaturschlüssel (Base64 einer debug.keystore), damit neue
-      # Versionen ohne Deinstallation installiert werden können. Ohne Secret: neuer Schlüssel je Lauf.
+      # Empfohlen: gleichbleibender Signaturschlüssel (Base64 einer debug.keystore) als Secret,
+      # damit neue Versionen ohne Deinstallation installiert werden können. Ohne Secret wird
+      # der zuletzt erzeugte Schlüssel aus dem Actions-Cache verwendet (verfällt nach 7 Tagen
+      # ohne Nutzung).
       KEYSTORE_B64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_B64 }}
       TMS_APP_URL: ${{ inputs.app_url }}
+      VERSION_CODE: ${{ github.run_number }}
+      VERSION_NAME: 1.${{ github.run_number }}
     defaults:
       run:
         working-directory: android-app
@@ -41,17 +56,41 @@ jobs:
           distribution: temurin
           java-version: "21"
       - run: npm ci
-      - name: Signaturschlüssel übernehmen (optional)
+      - name: Signaturschlüssel aus Secret
         if: env.KEYSTORE_B64 != ''
         run: mkdir -p ~/.android && printf '%s' "$KEYSTORE_B64" | base64 -d > ~/.android/debug.keystore
+      - name: Signaturschlüssel aus Cache (ohne Secret)
+        if: env.KEYSTORE_B64 == ''
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: android-debug-keystore-v1
       - name: Capacitor synchronisieren
         run: npx cap sync android
       - name: APK bauen
         working-directory: android-app/android
         run: ./gradlew assembleDebug --no-daemon --stacktrace
+      - name: Signatur anzeigen (SHA-256)
+        run: keytool -list -keystore ~/.android/debug.keystore -storepass android -alias androiddebugkey | grep -i "SHA-256" || true
       - uses: actions/upload-artifact@v4
         with:
           name: tms-fahrer-apk
           path: android-app/android/app/build/outputs/apk/debug/app-debug.apk
           retention-days: 30
           if-no-files-found: error
+      - name: Release „fahrer-app“ aktualisieren (fester Download-Link)
+        if: github.ref == 'refs/heads/main' || inputs.publish
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp android-app/android/app/build/outputs/apk/debug/app-debug.apk tms-fahrer.apk
+          sha256sum tms-fahrer.apk > tms-fahrer.apk.sha256
+          if ! gh release view fahrer-app >/dev/null 2>&1; then
+            gh release create fahrer-app --prerelease --target "$GITHUB_SHA" \
+              --title "TMS Fahrer-App (Android)" \
+              --notes "Android-Fahrer-App des TMS (Demo, Debug-Signatur, nicht aus dem Play Store). Installation und Kopplung: Seite /fahrer-app/installieren der Webapp."
+          fi
+          gh release upload fahrer-app tms-fahrer.apk tms-fahrer.apk.sha256 --clobber
+          gh release edit fahrer-app \
+            --notes "Android-Fahrer-App des TMS, Version ${VERSION_NAME} (Build ${GITHUB_SHA::7}). Debug-Signatur, Verteilung außerhalb des Play Store. Installation und Kopplung: Seite /fahrer-app/installieren der Webapp."

@@ -11,17 +11,33 @@ die App daher ohne neue APK. Die App ergänzt, was ein Browser nicht kann:
 
 ## APK erhalten
 
-Die APK baut GitHub Actions (Workflow **Android-App**, `.github/workflows/android.yml`) bei jeder
-Änderung unter `android-app/` oder manuell über *Actions → Android-App → Run workflow*. Ergebnis:
-Artefakt `tms-fahrer-apk` (ZIP mit `app-debug.apk`) am jeweiligen Lauf, 30 Tage verfügbar.
+**Für Fahrer:** In der Disposition unter *Fahrer → Fahrergerät koppeln → 1 · App installieren*
+den QR-Code mit dem Handy scannen oder direkt `<Webapp>/fahrer-app/installieren` öffnen und
+**App herunterladen (APK)** wählen.
+
+**Build und Veröffentlichung:** GitHub Actions (Workflow **Android-App**,
+`.github/workflows/android.yml`) baut die APK bei jeder Änderung unter `android-app/` oder
+manuell über *Actions → Android-App → Run workflow*. Jeder Lauf legt das Artefakt
+`tms-fahrer-apk` ab (30 Tage). Läufe auf `main` – oder manuelle Läufe mit der Option *publish* –
+ersetzen zusätzlich die Datei `tms-fahrer.apk` (mit `.sha256`) im Release **`fahrer-app`**:
+
+`https://github.com/<owner>/<repo>/releases/download/fahrer-app/tms-fahrer.apk`
+
+Diese Adresse bleibt bei neuen Versionen gleich; das Backend gibt sie über `GET /api/tms/app/info`
+an die Installationsseite weiter (abweichende Adresse: Umgebungsvariable `TMS_ANDROID_APK_URL`).
+`versionCode` ist die Laufnummer des Workflows, `versionName` `1.<Laufnummer>`.
 
 Installation auf dem Handy: APK öffnen und „Installation aus unbekannten Quellen“ für den
 Browser bzw. Dateimanager erlauben. Die APK ist mit einem Debug-Schlüssel signiert und für die
 direkte Weitergabe gedacht, nicht für den Play Store.
 
-Ohne das optionale Secret `ANDROID_DEBUG_KEYSTORE_B64` erzeugt jeder Lauf einen neuen Schlüssel;
-eine neue Version muss dann vor der Installation die alte ersetzen (deinstallieren). Mit Secret
-(Base64 einer `debug.keystore`) bleibt die Signatur gleich.
+**Signaturschlüssel:** Android installiert ein Update nur, wenn es mit demselben Schlüssel
+signiert ist. Der Workflow nimmt den Schlüssel aus dem Secret `ANDROID_DEBUG_KEYSTORE_B64`
+(Base64 einer `debug.keystore`), sonst aus dem Actions-Cache (`android-debug-keystore-v1`). Der
+Cache kann nach längerer Inaktivität verfallen; dann entsteht ein neuer Schlüssel und die App
+muss vor dem Update deinstalliert werden. Für dauerhaft gleiche Signatur das Secret setzen
+(*Settings → Secrets and variables → Actions*). Der SHA-256-Fingerabdruck des verwendeten
+Schlüssels steht im Protokoll jedes Laufs.
 
 ## Nutzung
 
@@ -45,7 +61,9 @@ APK: `android/app/build/outputs/apk/debug/app-debug.apk`.
 
 ## Grenzen
 
-- Ohne Internetverbindung ist die App nicht nutzbar (Hinweisseite mit „Erneut versuchen“).
+- Ohne Verbindung startet die App mit den zuletzt geladenen Touren; Rückmeldungen und Positionen
+  werden gepuffert und nachgesendet. Beim allerersten Start ist eine Verbindung nötig (sonst
+  Hinweisseite, die sich bei wiederhergestellter Verbindung selbst neu lädt).
 - Hersteller-Energiesparfunktionen können den Hintergrunddienst beenden; ggf. die
   Akku-Optimierung für „TMS Fahrer“ deaktivieren.
 - Eine Veröffentlichung im Play Store erfordert ein Entwicklerkonto (einmalige Gebühr) und eine
