@@ -52,6 +52,19 @@ interface Preview {
  * Tourbildung bzw. Bearbeitung einer noch nicht gestarteten Tour: Ressourcenwahl,
  * Restriktionsprüfung (Vorschau) und Anlage als Entwurf.
  */
+/**
+ * Vorschlag für die Abfahrt: 07:00 Uhr bzw. am aktuellen Tag die nächste Viertelstunde
+ * mindestens 10 min nach der Systemzeit (Demo: Simulationsuhr).
+ */
+function defaultStart(day: string, nowIso: string): string {
+  if (berlinDate(nowIso) !== day) return "07:00";
+  const [h, m] = berlinTime(nowIso).split(":").map(Number);
+  const minutes = Math.ceil((h * 60 + m + 10) / 15) * 15;
+  if (minutes < 7 * 60) return "07:00";
+  if (minutes >= 24 * 60) return "23:45";
+  return `${String(Math.floor(minutes / 60)).padStart(2, "0")}:${String(minutes % 60).padStart(2, "0")}`;
+}
+
 export function TourBuilder({
   data,
   tour,
@@ -72,7 +85,9 @@ export function TourBuilder({
   );
   const [vehicleId, setVehicleId] = useState(tour?.vehicle?.id ?? "");
   const [driverId, setDriverId] = useState(tour?.driver?.id ?? "");
-  const [start, setStart] = useState(tour ? berlinTime(tour.planned_start) : "07:00");
+  const [start, setStart] = useState(
+    tour ? berlinTime(tour.planned_start) : defaultStart(data.date, data.meta.now),
+  );
   const [orderIds, setOrderIds] = useState<string[]>(initialOrders);
   const [optimize, setOptimize] = useState(true);
   const [notes, setNotes] = useState(tour?.notes ?? "");
@@ -197,7 +212,15 @@ export function TourBuilder({
                 />
               )}
             </Field>
-            <Field label="Abfahrt Depot" required>
+            <Field
+              label="Abfahrt Depot"
+              required
+              hint={
+                berlinDate(data.meta.now) === data.date
+                  ? `${data.meta.simulated ? "Simulationsuhr" : "Uhrzeit"} jetzt: ${berlinTime(data.meta.now)} – Abfahrt muss danach liegen`
+                  : undefined
+              }
+            >
               {(id) => (
                 <Input
                   id={id}
