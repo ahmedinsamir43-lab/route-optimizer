@@ -23,6 +23,8 @@ from app.google_routes import GoogleApiError, RoutesClient
 from app.models import OptimizeRequest, OptimizeResponse
 from app.security import guard, guard_auth_check, guard_autocomplete, password_required
 from app.service import OptimizationError, optimize
+from app.tms.api import router as tms_router
+from app.tms.runtime import get_runtime
 from app.usage import AUTOCOMPLETE, UsageGuard, get_store
 
 # Gemeinsame .env im Projektordner (route-optimizer/.env), optional überschrieben durch
@@ -35,13 +37,16 @@ load_dotenv(_HERE.parent / ".env")
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.http = httpx.AsyncClient(timeout=httpx.Timeout(30.0))
+    if os.getenv("TMS_PREWARM", "1") == "1":
+        get_runtime().prewarm()  # Demodatensatz im Hintergrund erzeugen (ca. 3–4 s)
     try:
         yield
     finally:
         await app.state.http.aclose()
 
 
-app = FastAPI(title="Routenoptimierung", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="Routenoptimierung und Transportmanagement", version="2.0.0", lifespan=lifespan)
+app.include_router(tms_router)
 
 app.add_middleware(
     CORSMiddleware,

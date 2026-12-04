@@ -1,0 +1,128 @@
+"""Zentrale TMS-Konfiguration: Kostensätze, Fahrzeugtypen, Zielwerte, Schwellen.
+
+Alle Werte sind Standardannahmen für den Demobetrieb (siehe docs/ARCHITECTURE.md,
+Abschnitt „Annahmen“) und lassen sich ohne Codeänderung über eine JSON-Datei
+überschreiben: Umgebungsvariable ``TMS_CONFIG_FILE`` (flache Schlüssel wie unten).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass, field, fields, replace
+from functools import lru_cache
+
+from .domain import VehicleType
+
+# Fahrzeugtypen mit typischen Kenndaten. Kapazitäten und Verbräuche sind Richtwerte
+# [Quelle erforderlich: Herstellerangaben bzw. BGL-Kostenrechnung]; Mautsätze vereinfacht
+# als Durchschnitt je km Gesamtstrecke (Mautpflicht > 3,5 t zGG seit 01.07.2024,
+# [Quelle erforderlich: BFStrMG, Anlage 1]).
+DEFAULT_VEHICLE_TYPES: tuple[VehicleType, ...] = (
+    VehicleType(
+        code="VAN35",
+        label="Transporter 3,5 t",
+        payload_kg=1_200,
+        volume_m3=14.0,
+        pallets=4,
+        length_m=6.0,
+        width_m=2.0,
+        height_m=2.6,
+        fuel_type="Diesel",
+        consumption_l_per_100km=10.5,
+        cost_per_km_eur=0.12,
+        fixed_cost_per_day_eur=45.0,
+        toll_eur_per_km=0.0,
+        avg_speed_kmh=72.0,
+        license_class="B",
+    ),
+    VehicleType(
+        code="LKW75",
+        label="Lkw 7,5 t",
+        payload_kg=2_800,
+        volume_m3=36.0,
+        pallets=15,
+        length_m=8.5,
+        width_m=2.5,
+        height_m=3.4,
+        fuel_type="Diesel",
+        consumption_l_per_100km=18.0,
+        cost_per_km_eur=0.18,
+        fixed_cost_per_day_eur=85.0,
+        toll_eur_per_km=0.10,
+        avg_speed_kmh=66.0,
+        license_class="C1",
+    ),
+    VehicleType(
+        code="LKW12",
+        label="Lkw 12 t",
+        payload_kg=5_000,
+        volume_m3=45.0,
+        pallets=18,
+        length_m=10.0,
+        width_m=2.55,
+        height_m=3.6,
+        fuel_type="Diesel",
+        consumption_l_per_100km=22.0,
+        cost_per_km_eur=0.22,
+        fixed_cost_per_day_eur=110.0,
+        toll_eur_per_km=0.15,
+        avg_speed_kmh=64.0,
+        license_class="C",
+    ),
+    VehicleType(
+        code="SZM40",
+        label="Sattelzug 40 t",
+        payload_kg=24_000,
+        volume_m3=90.0,
+        pallets=33,
+        length_m=16.5,
+        width_m=2.55,
+        height_m=4.0,
+        fuel_type="Diesel",
+        consumption_l_per_100km=29.0,
+        cost_per_km_eur=0.30,
+        fixed_cost_per_day_eur=190.0,
+        toll_eur_per_km=0.24,
+        avg_speed_kmh=62.0,
+        license_class="CE",
+    ),
+)
+
+
+@dataclass(frozen=True)
+class TmsConfig:
+    fuel_price_eur_per_l: float = 1.65
+    hourly_wage_eur: float = 25.0
+    detour_factor: float = 1.3  # Straßen- zu Luftlinienentfernung
+    otd_target_percent: float = 95.0
+    utilization_target_percent: float = 75.0
+    risk_delay_minutes: float = 10.0
+    critical_delay_minutes: float = 30.0
+    drive_time_warning_minutes: float = 45.0
+    gps_stale_minutes: float = 10.0
+    co2_kg_per_l_diesel: float = 2.65  # Tank-to-Wheel [Quelle erforderlich: DIN EN 16258]
+    history_days: int = 35
+    demo_seed: int = 20_260_101
+    vehicle_types: tuple[VehicleType, ...] = field(default=DEFAULT_VEHICLE_TYPES)
+
+    def vehicle_type(self, code: str) -> VehicleType:
+        for vt in self.vehicle_types:
+            if vt.code == code:
+                return vt
+        raise KeyError(code)
+
+
+@lru_cache(maxsize=1)
+def load_config() -> TmsConfig:
+    config = TmsConfig()
+    path = os.getenv("TMS_CONFIG_FILE")
+    if not path:
+        return config
+    with open(path, encoding="utf-8") as fh:
+        raw = json.load(fh)
+    scalar = {f.name for f in fields(TmsConfig) if f.name != "vehicle_types"}
+    overrides = {k: v for k, v in raw.items() if k in scalar}
+    if "vehicle_types" in raw:
+        overrides["vehicle_types"] = tuple(VehicleType(**vt) for vt in raw["vehicle_types"])
+    return replace(config, **overrides)

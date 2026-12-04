@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import os
+
+os.environ.setdefault("TMS_PREWARM", "0")  # kein Demodatensatz im Hintergrund
+
 from collections.abc import Callable, Iterator
 
 import httpx
