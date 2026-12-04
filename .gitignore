@@ -6,3 +6,6 @@ __pycache__/
 .ruff_cache/
 node_modules/
 .next/
+
+# Lokale Betriebsdaten des TMS (TMS_LIVE_STORE=file)
+backend/data/

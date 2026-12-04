@@ -1,25 +1,26 @@
 """Deterministischer Demodatensatz für Präsentationen (keine kostenpflichtigen Abfragen).
 
 Der Datensatz ist technisch von Produktivdaten getrennt (``Dataset.source == "demo"``,
-eigene Klasse, nie persistiert) und vollständig konsistent: Aufträge verweisen auf Kunden
-und Touren, Touren auf Fahrer, Fahrzeuge und Aufträge, Kennzahlen werden ausschließlich
-aus diesen Datensätzen berechnet.
+nie persistiert) und vollständig konsistent: Aufträge verweisen auf Kunden und Touren,
+Touren auf Fahrer, Fahrzeuge und Aufträge; Kennzahlen werden ausschließlich aus diesen
+Datensätzen berechnet.
 
-Umfang (Standard): 5 Depots, 12 Kunden, 40 Fahrzeuge, 40 Fahrer, 100 aktuelle
-Transportaufträge, rund 27 Touren am Demotag sowie eine abgeschlossene Historie über
-``history_days`` Tage (archivierte Aufträge) für Trends und Vorperiodenvergleiche.
+Umfang (bewusst überschaubar): 2 Depots, 7 Kunden, 12 Fahrzeuge, 10 Fahrer, 7 Touren und
+rund 40 Aufträge am Demotag sowie eine abgeschlossene Historie über ``history_days`` Tage
+(archivierte Aufträge) für Trends und Vorperiodenvergleiche.
 """
 
 from __future__ import annotations
 
 import math
 import random
-from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 
 from ..timeplan import LOCAL_TZ
 from .config import TmsConfig, load_config
+from .dataset import Dataset
 from .domain import (
+    Absence,
     Customer,
     Depot,
     Driver,
@@ -40,6 +41,7 @@ from .geo import haversine_km
 from .planning import PlanStop, plan_tour
 from .reference_data import (
     CUSTOMERS,
+    DEMO_DEPOTS,
     DEPOTS,
     FIRST_NAMES,
     LAST_NAMES,
@@ -48,8 +50,11 @@ from .reference_data import (
     STREETS,
 )
 
-TOTAL_ORDERS = 100
-VEHICLE_MIX = ["VAN35", "VAN35", "LKW75", "LKW75", "LKW75", "LKW12", "LKW12", "SZM40"]
+__all__ = ["Dataset", "SIM_DAY_START", "build_demo_dataset", "local_dt", "order_price"]
+
+# Fahrzeuge je Depot; die ersten fünf haben einen Stammfahrer, das sechste ist Reserve.
+VEHICLE_MIX = ["VAN35", "LKW75", "LKW75", "LKW12", "SZM40", "VAN35"]
+DRIVERS_PER_DEPOT = 5
 LICENSES = {
     "B": ["B"],
     "C1": ["B", "C1"],
@@ -57,29 +62,12 @@ LICENSES = {
     "CE": ["B", "C1", "C", "CE"],
 }
 # Abfahrtszeiten am Demotag (lokal); die Simulationsuhr startet um SIM_DAY_START.
-TODAY_DEPARTURES = ["05:30", "06:00", "06:30", "07:00", "07:30", "08:00", "09:30", "11:00", "12:30"]
+TODAY_DEPARTURES = {
+    "D-KOE": ["05:30", "06:30", "07:30", "11:30"],
+    "D-FRA": ["06:00", "07:00", "09:30"],
+}
+UNPLANNED_ORDERS = 12
 SIM_DAY_START = time(10, 30)
-
-
-@dataclass
-class Dataset:
-    day: date
-    source: str
-    generated_at: datetime
-    depots: dict[str, Depot]
-    customers: dict[str, Customer]
-    vehicles: dict[str, Vehicle]
-    drivers: dict[str, Driver]
-    orders: dict[str, Order]
-    tours: dict[str, Tour]
-    archive_orders: dict[str, Order] = field(default_factory=dict)
-    history_tours: list[Tour] = field(default_factory=list)
-
-    def all_tours(self) -> list[Tour]:
-        return [*self.history_tours, *self.tours.values()]
-
-    def order(self, order_id: str) -> Order:
-        return self.orders.get(order_id) or self.archive_orders[order_id]
 
 
 def local_dt(day: date, hhmm: str | time) -> datetime:
@@ -96,6 +84,21 @@ def _ceil15(dt: datetime) -> datetime:
     return floored if floored == dt else floored + timedelta(minutes=15)
 
 
+def order_price(customer: Customer, depot: Depot, site: Location, pallets: int, config: TmsConfig):
+    """Transportpreis nach Preisliste des Kunden (Straßen-km geschätzt)."""
+    road_km = (
+        haversine_km(depot.location.lat, depot.location.lng, site.lat, site.lng)
+        * config.detour_factor
+    )
+    price = (
+        customer.price_base_eur
+        + customer.price_per_km_eur * road_km
+        + customer.price_per_pallet_eur * pallets
+        + (25 if pallets >= 10 else 0)
+    )
+    return round(price, 2)
+
+
 class _Builder:
     def __init__(self, day: date, config: TmsConfig) -> None:
         self.day = day
@@ -107,7 +110,8 @@ class _Builder:
     # ---------------------------------------------------------------- Stammdaten
     def depots(self) -> dict[str, Depot]:
         out = {}
-        for depot_id, (name, city, lat, lng, _) in DEPOTS.items():
+        for depot_id in DEMO_DEPOTS:
+            name, city, lat, lng, _ = DEPOTS[depot_id]
             out[depot_id] = Depot(
                 id=depot_id,
                 name=name,
@@ -119,7 +123,11 @@ class _Builder:
 
     def customers(self) -> dict[str, Customer]:
         out = {}
-        for k, (name, segment, depot_id) in enumerate(CUSTOMERS, start=1):
+        k = 0
+        for name, segment, depot_id in CUSTOMERS:
+            if depot_id not in DEMO_DEPOTS:
+                continue
+            k += 1
             cities = self.rng.sample(REGIONS[depot_id], 4)
             sites = [
                 Location(
@@ -131,8 +139,23 @@ class _Builder:
                 )
                 for city, lat, lng in cities
             ]
+            slug = name.split()[0].lower()
             cid = f"C-{k:03d}"
-            out[cid] = Customer(id=cid, name=name, segment=segment, city=sites[0].city, sites=sites)
+            out[cid] = Customer(
+                id=cid,
+                name=name,
+                segment=segment,
+                city=sites[0].city,
+                sites=sites,
+                depot_id=depot_id,
+                contact_name=f"{self.rng.choice(FIRST_NAMES)} {self.rng.choice(LAST_NAMES)}",
+                email=f"disposition@{slug}.example",
+                phone=f"+49 30 0000 {k:04d}",
+                price_base_eur=round(self.rng.uniform(36, 48), 2),
+                price_per_km_eur=round(self.rng.uniform(1.05, 1.3), 2),
+                price_per_pallet_eur=round(self.rng.uniform(9, 13), 2),
+                payment_terms_days=self.rng.choice([14, 30, 30, 45]),
+            )
         return out
 
     def fleet(self) -> tuple[dict[str, Vehicle], dict[str, Driver]]:
@@ -141,12 +164,31 @@ class _Builder:
         names = [(f, la) for f in FIRST_NAMES for la in LAST_NAMES]
         self.rng.shuffle(names)
         k = 0
-        for depot_id, (_, _, _, _, prefix) in DEPOTS.items():
-            for code in VEHICLE_MIX:
+        d = 0
+        for depot_id in DEMO_DEPOTS:
+            prefix = DEPOTS[depot_id][4]
+            for slot, code in enumerate(VEHICLE_MIX):
                 k += 1
                 vt = self.config.vehicle_type(code)
                 odometer = self.rng.randint(35_000, 420_000)
-                vid, did = f"V-{k:03d}", f"F-{k:03d}"
+                vid = f"V-{k:03d}"
+                did = None
+                if slot < DRIVERS_PER_DEPOT:
+                    d += 1
+                    did = f"F-{d:03d}"
+                    first, last = names[d]
+                    drivers[did] = Driver(
+                        id=did,
+                        name=f"{first} {last}",
+                        phone=f"+49 151 0000 {d:04d}",
+                        email=f"{first.lower()}.{last.lower()}@demo-logistik.example",
+                        license_classes=LICENSES[vt.license_class],
+                        depot_id=depot_id,
+                        shift_start="05:00",
+                        shift_end="15:00",
+                        status=DriverStatus.AVAILABLE,
+                        vehicle_id=vid,
+                    )
                 vehicles[vid] = Vehicle(
                     id=vid,
                     plate=f"{prefix}-TM {100 + k}",
@@ -156,20 +198,8 @@ class _Builder:
                     availability=VehicleAvailability.AVAILABLE,
                     maintenance_status="ok",
                     maintenance_due_km=(odometer // 60_000 + 1) * 60_000,
+                    maintenance_due_date=self.day + timedelta(days=self.rng.randint(12, 160)),
                     driver_id=did,
-                )
-                first, last = names[k]
-                drivers[did] = Driver(
-                    id=did,
-                    name=f"{first} {last}",
-                    phone=f"+49 151 0000 {k:04d}",
-                    email=f"{first.lower()}.{last.lower()}@demo-logistik.example",
-                    license_classes=LICENSES[vt.license_class],
-                    depot_id=depot_id,
-                    shift_start="05:00",
-                    shift_end="15:00",
-                    status=DriverStatus.AVAILABLE,
-                    vehicle_id=vid,
                 )
         return vehicles, drivers
 
@@ -193,11 +223,6 @@ class _Builder:
         weight = round(pallets * self.rng.uniform(180, 520))
         if max_weight is not None:
             weight = max(50, min(weight, round(max_weight)))
-        road_km = (
-            haversine_km(depot.location.lat, depot.location.lng, site.lat, site.lng)
-            * self.config.detour_factor
-        )
-        price = 40 + 1.15 * road_km + 11 * pallets + (25 if pallets >= 10 else 0)
         requirements = []
         if self.rng.random() < 0.12:
             requirements.append(self.rng.choice(REQUIREMENTS))
@@ -205,6 +230,7 @@ class _Builder:
             id=number,
             number=number,
             customer_id=customer.id,
+            depot_id=depot.id,
             pickup=depot.location,
             delivery=site,
             # vorläufig; nach der Tourenplanung auf die geplanten Zeiten gesetzt
@@ -219,10 +245,11 @@ class _Builder:
             loading_minutes=min(30.0, 5 + 2 * pallets),
             unloading_minutes=min(45.0, 10 + 2.5 * pallets),
             requirements=requirements,
-            price_eur=round(price, 2),
+            price_eur=order_price(customer, depot, site, pallets, self.config),
             status=OrderStatus.NEW,
             created_at=created,
             archived=archived,
+            reference=f"PO-{self.rng.randint(100000, 999999)}",
         )
 
     def _tour(
@@ -280,30 +307,14 @@ class _Builder:
             order.pickup_window = TimeWindow(start=start - timedelta(minutes=90), end=start)
             order.tour_id = tour_id
             order.driver_id = driver.id
-        revenue = round(sum(o.price_eur for o in orders), 2)
-        s = plan.summary
-        tour = Tour(
-            id=tour_id,
-            number=number,
-            status=TourStatus.COMPLETED if archived else TourStatus.ASSIGNED,
-            depot_id=depot.id,
-            driver_id=driver.id,
-            vehicle_id=vehicle.id,
-            stops=plan.stops,
-            breaks=plan.breaks,
-            planned_start=plan.stops[0].planned_arrival,
-            planned_end=plan.stops[-1].planned_departure,
-            distance_km=round(s.distance_km, 2),
-            drive_minutes=round(s.driving_minutes, 1),
-            service_minutes=round(s.service_minutes, 1),
-            reference_distance_km=round(plan.reference.distance_km, 2),
-            reference_drive_minutes=round(plan.reference.driving_minutes, 1),
-            reference_cost=plan.reference_cost,
-            planned_cost=plan.planned_cost,
-            revenue_eur=revenue,
-            load_weight_kg=sum(o.weight_kg for o in orders),
-            load_pallets=sum(o.pallets for o in orders),
-            load_volume_m3=round(sum(o.volume_m3 for o in orders), 2),
+        tour = plan.to_tour(
+            tour_id,
+            number,
+            TourStatus.COMPLETED if archived else TourStatus.ASSIGNED,
+            depot.id,
+            driver.id,
+            vehicle.id,
+            orders,
         )
         return tour, orders
 
@@ -338,8 +349,8 @@ class _Builder:
             if weekday == 6:
                 continue  # sonntags kein Betrieb (Sonn- und Feiertagsfahrverbot, § 30 StVO)
             for depot_id, depot in depots.items():
-                pairs = [v for v in vehicles.values() if v.depot_id == depot_id]
-                count = self.rng.randint(1, 2) if weekday == 5 else self.rng.randint(3, 5)
+                pairs = [v for v in vehicles.values() if v.depot_id == depot_id and v.driver_id]
+                count = 1 if weekday == 5 else self.rng.randint(3, 4)
                 for k, vehicle in enumerate(self.rng.sample(pairs, count)):
                     start = local_dt(
                         day, f"{self.rng.randint(5, 9):02d}:{self.rng.choice([0, 30]):02d}"
@@ -373,13 +384,10 @@ class _Builder:
         by_depot = _by_depot(customers)
         tours: dict[str, Tour] = {}
         orders: dict[str, Order] = {}
-        plan_per_depot = [6, 5, 6, 5, 5]
-        for (depot_id, depot), count in zip(depots.items(), plan_per_depot, strict=True):
-            fleet = [v for v in vehicles.values() if v.depot_id == depot_id]
-            # zwei Fahrzeuge je Depot bleiben als Reserve bzw. in der Werkstatt
-            chosen = self.rng.sample(fleet, count)
-            departures = sorted(self.rng.sample(TODAY_DEPARTURES, count))
-            for k, (vehicle, dep) in enumerate(zip(chosen, departures, strict=True)):
+        for depot_id, depot in depots.items():
+            fleet = [v for v in vehicles.values() if v.depot_id == depot_id and v.driver_id]
+            departures = TODAY_DEPARTURES[depot_id]
+            for k, (vehicle, dep) in enumerate(zip(fleet, departures, strict=False)):
                 number = f"T-{self.day:%y%m%d}-{depot_id[2:]}{k + 1}"
                 tour, tour_orders = self._tour(
                     number,
@@ -388,9 +396,9 @@ class _Builder:
                     drivers[vehicle.driver_id or ""],
                     by_depot[depot_id],
                     local_dt(self.day, dep),
-                    self.rng.randint(2, 4),
+                    self.rng.randint(3, 5),
                     archived=False,
-                    time_limit_s=0.03,
+                    time_limit_s=0.05,
                 )
                 tours[tour.id] = tour
                 for o in tour_orders:
@@ -434,14 +442,10 @@ class _Builder:
         running.sort(key=lambda t: t.id)
         self.rng.shuffle(running)
         specials = [
-            Scenario(kind="delay", final_delay_minutes=self.rng.uniform(55, 80)),
-            Scenario(kind="delay", final_delay_minutes=self.rng.uniform(40, 55)),
-            Scenario(kind="delay", final_delay_minutes=self.rng.uniform(14, 24)),
-            Scenario(kind="delay", final_delay_minutes=self.rng.uniform(12, 20)),
-            Scenario(kind="unplanned_stop", event_at_share=0.45, event_minutes=35),
-            Scenario(kind="gps_lost", event_at_share=0.5, final_delay_minutes=4),
-            Scenario(kind="deviation", event_at_share=0.4, final_delay_minutes=9),
+            Scenario(kind="delay", final_delay_minutes=self.rng.uniform(50, 70)),
+            Scenario(kind="delay", final_delay_minutes=self.rng.uniform(14, 22)),
             Scenario(kind="breakdown", event_at_share=0.55),
+            Scenario(kind="gps_lost", event_at_share=0.5, final_delay_minutes=4),
         ]
         for tour in tours.values():
             tour.scenario = Scenario(final_delay_minutes=self.rng.uniform(0, 6))
@@ -456,20 +460,18 @@ class _Builder:
     ) -> None:
         customer_list = list(customers.values())
         created_base = local_dt(self.day, "07:00")
-        remaining = TOTAL_ORDERS - len(orders)
-        for k in range(remaining):
+        for k in range(UNPLANNED_ORDERS):
             customer = customer_list[k % len(customer_list)]
-            depot_id = next(c[2] for c in CUSTOMERS if c[0] == customer.name)
-            depot = depots[depot_id]
+            depot = depots[customer.depot_id or DEMO_DEPOTS[0]]
             site = self.rng.choice(customer.sites)
             created = created_base + timedelta(minutes=self.rng.randint(0, 200))
-            order = self._order(customer, site, depot, None, self.rng.randint(1, 8), False, created)
-            tomorrow = k % 3 != 0
-            day = self.day + timedelta(days=1) if tomorrow else self.day
-            start_h = self.rng.randint(7, 13) if tomorrow else self.rng.randint(14, 16)
+            order = self._order(customer, site, depot, None, self.rng.randint(1, 6), False, created)
+            today = 2 <= k < 6
+            day = self.day if today else self.day + timedelta(days=1)
+            start_h = self.rng.randint(14, 15) if today else self.rng.randint(7, 13)
             order.delivery_window = TimeWindow(
                 start=local_dt(day, f"{start_h:02d}:00"),
-                end=local_dt(day, f"{start_h + 2:02d}:00"),
+                end=local_dt(day, f"{start_h + 3:02d}:00"),
             )
             order.pickup_window = TimeWindow(
                 start=order.delivery_window.start - timedelta(hours=4),
@@ -481,7 +483,7 @@ class _Builder:
                 order.status = OrderStatus.NEW
             else:
                 order.status = OrderStatus.OPEN
-            if not tomorrow and k >= 2:
+            if today:
                 order.priority = Priority.URGENT if k % 2 == 0 else Priority.HIGH
             order.history = [StatusChange(at=created, status=OrderStatus.NEW)]
             if order.status != OrderStatus.NEW:
@@ -492,10 +494,9 @@ class _Builder:
 
 
 def _by_depot(customers: dict[str, Customer]) -> dict[str, list[Customer]]:
-    out: dict[str, list[Customer]] = {d: [] for d in DEPOTS}
-    for (name, _, depot_id), customer in zip(CUSTOMERS, customers.values(), strict=True):
-        assert customer.name == name
-        out[depot_id].append(customer)
+    out: dict[str, list[Customer]] = {d: [] for d in DEMO_DEPOTS}
+    for customer in customers.values():
+        out[customer.depot_id or DEMO_DEPOTS[0]].append(customer)
     return out
 
 
@@ -509,17 +510,20 @@ def build_demo_dataset(day: date, config: TmsConfig | None = None) -> Dataset:
     tours, orders = b.today(depots, customers, vehicles, drivers)
 
     used_drivers = {t.driver_id for t in tours.values()}
-    idle_vehicles = [
-        v for v in vehicles.values() if v.availability == VehicleAvailability.AVAILABLE
-    ]
-    for v in idle_vehicles[:3]:
-        v.availability = VehicleAvailability.MAINTENANCE
-        v.maintenance_status = "Inspektion (geplant)"
-    absent = ["Urlaub", "Arbeitsunfähig", "Schulung (BKrFQG)", "Tägliche Ruhezeit"]
-    idle_drivers = [d for d in drivers.values() if d.id not in used_drivers]
-    for d, reason in zip(idle_drivers, absent, strict=False):
-        d.status = DriverStatus.UNAVAILABLE if "Ruhezeit" not in reason else DriverStatus.OFFLINE
-        d.absence_reason = reason
+    # Frankfurt: ein Fahrer im Urlaub, dessen Fahrzeug in der Inspektion
+    fra_idle = [d for d in drivers.values() if d.depot_id == "D-FRA" and d.id not in used_drivers]
+    if fra_idle:
+        absent = fra_idle[0]
+        absent.status = DriverStatus.UNAVAILABLE
+        absent.absence_reason = "Urlaub"
+        absent.absences = [
+            Absence(start=day - timedelta(days=2), end=day + timedelta(days=5), reason="Urlaub")
+        ]
+        if absent.vehicle_id:
+            v = vehicles[absent.vehicle_id]
+            v.availability = VehicleAvailability.MAINTENANCE
+            v.maintenance_status = "Inspektion (geplant)"
+            v.maintenance_due_date = day
     cutoff = day - timedelta(days=30)
     for d in drivers.values():
         d.completed_tours_30d = sum(
@@ -529,6 +533,13 @@ def build_demo_dataset(day: date, config: TmsConfig | None = None) -> Dataset:
         due = v.maintenance_due_km - v.odometer_km
         if v.availability != VehicleAvailability.MAINTENANCE and due < 2_500:
             v.maintenance_status = f"Wartung fällig in {math.floor(due / 100) * 100} km"
+
+    counters = {f"order-{day:%y%m%d}": b.order_seq}
+    for depot_id in depots:
+        counters[f"tour-{day:%y%m%d}-{depot_id[2:]}"] = len(TODAY_DEPARTURES[depot_id])
+    counters["customer"] = len(customers)
+    counters["vehicle"] = len(vehicles)
+    counters["driver"] = len(drivers)
 
     return Dataset(
         day=day,
@@ -542,4 +553,5 @@ def build_demo_dataset(day: date, config: TmsConfig | None = None) -> Dataset:
         tours=tours,
         archive_orders=archive,
         history_tours=history,
+        counters=counters,
     )

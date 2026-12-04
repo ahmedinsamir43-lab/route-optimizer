@@ -5,8 +5,8 @@ from __future__ import annotations
 from datetime import datetime
 
 from .analytics import utilization
-from .demo import Dataset
-from .domain import DriverStatus, LiveState, OrderStatus, Tour, VehicleAvailability
+from .dataset import Dataset
+from .domain import DriverStatus, LiveState, OrderStatus, Tour, TourStatus, VehicleAvailability
 from .geo import nearest
 from .live import StopState, TourLive
 from .reference_data import all_places
@@ -114,6 +114,16 @@ def tour_row(live: TourLive, ds: Dataset) -> dict[str, object]:
         "reference_distance_km": t.reference_distance_km,
         "reference_cost": t.reference_cost.total_eur,
         "simulated": t.simulated,
+        "rev": t.rev,
+        "execution_mode": t.execution.mode,
+        "stored_status": t.status.value,
+        "started": live.phase != "planned",
+        "notes": t.notes,
+        "load_pallets": t.load_pallets,
+        "load_weight_kg": t.load_weight_kg,
+        "window_violations_planned": t.window_violations_planned,
+        "position_source": live.position_source,
+        "service_date": t.service_date.isoformat(),
     }
 
 
@@ -145,12 +155,47 @@ def tour_detail(live: TourLive, ds: Dataset) -> dict[str, object]:
     return row
 
 
-def driver_rows(ds: Dataset, lives: dict[str, TourLive]) -> list[dict[str, object]]:
-    by_driver = {lv.tour.driver_id: lv for lv in lives.values()}
+def _current(lives: list[TourLive], now: datetime) -> TourLive | None:
+    """Maßgebliche Tour einer Ressource am Tag: laufend > nächste geplante > letzte beendete."""
+    if not lives:
+        return None
+    running = [lv for lv in lives if lv.phase in ("in_progress", "aborted")]
+    if running:
+        return running[0]
+    planned = sorted(
+        (lv for lv in lives if lv.phase == "planned" and lv.tour.status != TourStatus.CANCELLED),
+        key=lambda lv: lv.tour.planned_start,
+    )
+    if planned:
+        return planned[0]
+    done = sorted(
+        (lv for lv in lives if lv.phase == "completed"), key=lambda lv: lv.tour.planned_end
+    )
+    return done[-1] if done else None
+
+
+def _group(lives: dict[str, TourLive], attr: str) -> dict[str, list[TourLive]]:
+    out: dict[str, list[TourLive]] = {}
+    for lv in lives.values():
+        key = getattr(lv.tour, attr)
+        if key and lv.tour.status not in (TourStatus.CANCELLED, TourStatus.DRAFT):
+            out.setdefault(key, []).append(lv)
+    return out
+
+
+def driver_rows(
+    ds: Dataset, lives: dict[str, TourLive], now: datetime | None = None
+) -> list[dict[str, object]]:
+    grouped = _group(lives, "driver_id")
     rows = []
     for d in ds.drivers.values():
-        lv = by_driver.get(d.id)
+        tours_today = grouped.get(d.id, [])
+        lv = _current(tours_today, now or ds.generated_at)
         status = d.status
+        absence = d.absence_on(ds.day)
+        absence_reason = absence.reason if absence else d.absence_reason
+        if absence is not None:
+            status = DriverStatus.UNAVAILABLE
         connection = "none"
         position = None
         place = None
@@ -164,15 +209,33 @@ def driver_rows(ds: Dataset, lives: dict[str, TourLive]) -> list[dict[str, objec
                 status = DriverStatus.AVAILABLE
                 position = _pt(lv.position)
                 place = nearest(lv.position[0], lv.position[1], _PLACES)[0]
+        driven = sum(x.driven_minutes for x in tours_today)
         rows.append(
             {
                 "id": d.id,
                 "name": d.name,
+                "phone": d.phone,
+                "email": d.email,
                 "depot_id": d.depot_id,
                 "status": status.value,
-                "absence_reason": d.absence_reason,
+                "absence_reason": absence_reason,
+                "absences": [a.model_dump(mode="json") for a in d.absences],
                 "license_classes": d.license_classes,
+                "shift_start": d.shift_start,
+                "shift_end": d.shift_end,
                 "vehicle_id": d.vehicle_id,
+                "active": d.active,
+                "notes": d.notes,
+                "tours_today": [
+                    {
+                        "id": x.tour.id,
+                        "number": x.tour.number,
+                        "phase": x.phase,
+                        "start": _iso(x.tour.planned_start),
+                        "end": _iso(x.tour.planned_end),
+                    }
+                    for x in sorted(tours_today, key=lambda x: x.tour.planned_start)
+                ],
                 "tour_id": lv.tour.id if lv else None,
                 "tour_number": lv.tour.number if lv else None,
                 "tour_phase": lv.phase if lv else None,
@@ -183,38 +246,44 @@ def driver_rows(ds: Dataset, lives: dict[str, TourLive]) -> list[dict[str, objec
                 "place": place,
                 "last_update": _iso(lv.last_update) if lv else None,
                 "connection": connection,
-                "remaining_drive_day_minutes": (lv.remaining_drive_day_minutes if lv else 540.0),
+                "remaining_drive_day_minutes": round(max(0.0, 540.0 - driven), 1),
                 "remaining_drive_block_minutes": (
-                    lv.remaining_drive_block_minutes if lv else 270.0
+                    lv.remaining_drive_block_minutes if lv and lv.phase != "planned" else 270.0
                 ),
-                "driven_minutes": lv.driven_minutes if lv else 0.0,
+                "driven_minutes": round(driven, 1),
                 "drive_time_source": "estimated",
                 "completed_tours_30d": d.completed_tours_30d,
-                "simulated": True,
+                "simulated": ds.simulated,
             }
         )
     return rows
 
 
-def vehicle_rows(ds: Dataset, lives: dict[str, TourLive]) -> list[dict[str, object]]:
-    by_vehicle = {lv.tour.vehicle_id: lv for lv in lives.values()}
+def vehicle_rows(
+    ds: Dataset, lives: dict[str, TourLive], now: datetime | None = None
+) -> list[dict[str, object]]:
+    grouped = _group(lives, "vehicle_id")
     rows = []
     for v in ds.vehicles.values():
-        lv = by_vehicle.get(v.id)
-        depot = ds.depots[v.depot_id].location
+        lv = _current(grouped.get(v.id, []), now or ds.generated_at)
+        depot = ds.depots[v.depot_id].location if v.depot_id in ds.depots else None
         availability = v.availability
         state = "idle"
-        position = {"lat": depot.lat, "lng": depot.lng}
+        position = {"lat": depot.lat, "lng": depot.lng} if depot else None
         if lv is not None:
             state = lv.state.value
             if lv.phase != "planned":
                 position = _pt(lv.position)
-            if lv.phase == "aborted":
+            if lv.phase == "aborted" and lv.tour.execution.abort_reason == "breakdown":
                 availability = VehicleAvailability.BREAKDOWN
-            elif lv.phase == "completed":
+            elif lv.phase == "in_progress":
+                availability = VehicleAvailability.IN_USE
+            elif lv.phase == "completed" and availability == VehicleAvailability.IN_USE:
                 availability = VehicleAvailability.AVAILABLE
-        elif availability == VehicleAvailability.MAINTENANCE:
+        elif availability in (VehicleAvailability.MAINTENANCE, VehicleAvailability.BREAKDOWN):
             state = LiveState.NO_SIGNAL.value
+        elif availability == VehicleAvailability.IN_USE:
+            availability = VehicleAvailability.AVAILABLE
         rows.append(
             {
                 "id": v.id,
@@ -223,17 +292,27 @@ def vehicle_rows(ds: Dataset, lives: dict[str, TourLive]) -> list[dict[str, obje
                 "type_code": v.type.code,
                 "depot_id": v.depot_id,
                 "availability": availability.value,
+                "stored_availability": v.availability.value,
                 "state": state,
                 "position": position,
                 "driver_id": v.driver_id,
                 "tour_id": lv.tour.id if lv else None,
+                "tour_number": lv.tour.number if lv else None,
                 "last_update": _iso(lv.last_update) if lv else None,
                 "odometer_km": v.odometer_km,
                 "maintenance_status": v.maintenance_status,
+                "maintenance_due_km": v.maintenance_due_km,
+                "maintenance_due_date": v.maintenance_due_date.isoformat()
+                if v.maintenance_due_date
+                else None,
+                "maintenance_log": [m.model_dump(mode="json") for m in v.maintenance_log],
                 "payload_kg": v.type.payload_kg,
                 "pallets": v.type.pallets,
                 "volume_m3": v.type.volume_m3,
+                "license_class": v.type.license_class,
                 "telematics": v.telematics,
+                "active": v.active,
+                "notes": v.notes,
             }
         )
     return rows
@@ -242,25 +321,49 @@ def vehicle_rows(ds: Dataset, lives: dict[str, TourLive]) -> list[dict[str, obje
 def order_rows(ds: Dataset, status: dict[str, OrderStatus]) -> list[dict[str, object]]:
     rows = []
     for o in ds.orders.values():
-        customer = ds.customers[o.customer_id]
+        customer = ds.customers.get(o.customer_id)
+        tour = ds.tours.get(o.tour_id or "")
         rows.append(
             {
                 "id": o.id,
                 "number": o.number,
-                "customer": customer.name,
+                "customer_id": o.customer_id,
+                "customer": customer.name if customer else o.customer_id,
+                "depot_id": o.depot_id,
                 "pickup_city": o.pickup.city,
+                "delivery": o.delivery.model_dump(),
                 "delivery_city": o.delivery.city,
                 "delivery_address": o.delivery.address,
                 "delivery_window_start": _iso(o.delivery_window.start),
                 "delivery_window_end": _iso(o.delivery_window.end),
                 "priority": o.priority.value,
                 "weight_kg": o.weight_kg,
+                "volume_m3": o.volume_m3,
                 "pallets": o.pallets,
+                "loading_minutes": o.loading_minutes,
+                "unloading_minutes": o.unloading_minutes,
+                "requirements": o.requirements,
+                "notes": o.notes,
+                "reference": o.reference,
                 "price_eur": o.price_eur,
-                "status": status[o.id].value,
+                "status": status.get(o.id, o.status).value,
                 "planning_status": o.status.value,
                 "tour_id": o.tour_id,
+                "tour_number": tour.number if tour else None,
                 "driver_id": o.driver_id,
+                "created_at": _iso(o.created_at),
+                "history": [h.model_dump(mode="json") for h in o.history],
             }
         )
+    rows.sort(key=lambda r: (str(r["delivery_window_start"]), str(r["number"])))
     return rows
+
+
+def customer_rows(ds: Dataset) -> list[dict[str, object]]:
+    counts: dict[str, int] = {}
+    for o in ds.orders.values():
+        counts[o.customer_id] = counts.get(o.customer_id, 0) + 1
+    return [
+        {**c.model_dump(mode="json"), "open_orders": counts.get(c.id, 0)}
+        for c in sorted(ds.customers.values(), key=lambda c: c.name)
+    ]

@@ -3,6 +3,8 @@ from __future__ import annotations
 import os
 
 os.environ.setdefault("TMS_PREWARM", "0")  # kein Demodatensatz im Hintergrund
+os.environ.setdefault("TMS_LIVE_STORE", "memory")  # Betriebsdaten nur im Speicher
+os.environ.setdefault("TMS_GEOCODER", "off")  # keine Netzabfragen in Tests
 
 from collections.abc import Callable, Iterator
 

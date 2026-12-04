@@ -126,3 +126,48 @@ def load_config() -> TmsConfig:
     if "vehicle_types" in raw:
         overrides["vehicle_types"] = tuple(VehicleType(**vt) for vt in raw["vehicle_types"])
     return replace(config, **overrides)
+
+
+EDITABLE_SETTINGS: dict[str, tuple[float, float]] = {
+    # Schlüssel: (Minimum, Maximum) für die Validierung in den Einstellungen
+    "fuel_price_eur_per_l": (0.5, 5.0),
+    "hourly_wage_eur": (5.0, 120.0),
+    "detour_factor": (1.0, 2.0),
+    "otd_target_percent": (50.0, 100.0),
+    "utilization_target_percent": (10.0, 100.0),
+    "risk_delay_minutes": (1.0, 240.0),
+    "critical_delay_minutes": (2.0, 480.0),
+    "drive_time_warning_minutes": (5.0, 120.0),
+    "gps_stale_minutes": (1.0, 120.0),
+    "co2_kg_per_l_diesel": (1.0, 4.0),
+}
+
+
+def config_to_dict(config: TmsConfig) -> dict[str, object]:
+    out: dict[str, object] = {k: getattr(config, k) for k in EDITABLE_SETTINGS}
+    out["vehicle_types"] = [vt.model_dump() for vt in config.vehicle_types]
+    return out
+
+
+def apply_settings(config: TmsConfig, values: dict[str, object]) -> TmsConfig:
+    """Geprüfte Übernahme geänderter Einstellungen (unbekannte Schlüssel werden abgelehnt)."""
+    overrides: dict[str, object] = {}
+    for key, value in values.items():
+        if key == "vehicle_types":
+            types = tuple(VehicleType.model_validate(vt) for vt in value)  # type: ignore[union-attr]
+            codes = [vt.code for vt in types]
+            if len(set(codes)) != len(codes) or not types:
+                raise ValueError("Fahrzeugtypen benötigen eindeutige Kürzel")
+            overrides[key] = types
+            continue
+        if key not in EDITABLE_SETTINGS:
+            raise ValueError(f"Unbekannte Einstellung: {key}")
+        low, high = EDITABLE_SETTINGS[key]
+        number = float(value)  # type: ignore[arg-type]
+        if not low <= number <= high:
+            raise ValueError(f"{key} muss zwischen {low} und {high} liegen")
+        overrides[key] = number
+    merged = replace(config, **overrides)
+    if merged.risk_delay_minutes >= merged.critical_delay_minutes:
+        raise ValueError("Die Risikoschwelle muss unter der kritischen Schwelle liegen")
+    return merged

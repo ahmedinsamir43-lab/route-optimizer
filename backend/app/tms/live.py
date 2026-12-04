@@ -90,6 +90,8 @@ class TourLive:
     planned_path: list[Point]
     traveled_path: list[Point]
     events: list[str] = field(default_factory=list)
+    position_source: str = "simulated"  # simulated | gps | estimated
+    since_break_minutes: float = 0.0
 
     @property
     def window_violations(self) -> int:
@@ -278,7 +280,7 @@ def _state_at(
     return position, traveled, activity, stop_index, driven_min, km, since_break
 
 
-def _window_state(arrival: datetime | None, window_end: datetime | None, done: bool) -> str | None:
+def window_state(arrival: datetime | None, window_end: datetime | None, done: bool) -> str | None:
     if window_end is None or arrival is None:
         return None
     if arrival > window_end:
@@ -315,7 +317,7 @@ def evaluate(tour: Tour, at: datetime, config: TmsConfig) -> TourLive:
     e = _minutes(start, at)
     deviation_seq = _deviation_leg(tour, clock, segments)
     planned_path = [_point(tour, k) for k in range(len(tour.stops))]
-    if tour.status in (TourStatus.CANCELLED,):
+    if tour.status in (TourStatus.CANCELLED, TourStatus.DRAFT):
         e = -1.0
 
     if e <= 0:
@@ -392,7 +394,7 @@ def evaluate(tour: Tour, at: datetime, config: TmsConfig) -> TourLive:
             departure = None
             delay = current_delay
         ws = (
-            _window_state(arrival, window.end if window else None, state in ("done", "current"))
+            window_state(arrival, window.end if window else None, state in ("done", "current"))
             if stop.kind == "delivery"
             else None
         )
@@ -496,7 +498,43 @@ def evaluate(tour: Tour, at: datetime, config: TmsConfig) -> TourLive:
         planned_path=planned_path,
         traveled_path=traveled,
         events=events,
+        since_break_minutes=round(since_break_actual, 1),
     )
+
+
+def classify(
+    phase: str,
+    broken: bool,
+    gps_ok: bool,
+    delay: float,
+    stops: list[StopState],
+    config: TmsConfig,
+) -> LiveState:
+    """Ampelstatus nach denselben Regeln für simulierte und gemeldete Touren."""
+    if phase == "planned":
+        return LiveState.PLANNED
+    if phase == "completed":
+        return LiveState.ON_TIME
+    if broken or phase == "aborted":
+        return LiveState.CRITICAL
+    if not gps_ok:
+        return LiveState.NO_SIGNAL
+    if delay >= config.critical_delay_minutes or any(s.window_state == "late" for s in stops):
+        return LiveState.CRITICAL
+    if delay >= config.risk_delay_minutes or any(s.window_state == "risk" for s in stops):
+        return LiveState.RISK
+    return LiveState.EN_ROUTE
+
+
+DRIVER_STATUS_BY_ACTIVITY = {
+    "waiting": DriverStatus.AVAILABLE,
+    "loading": DriverStatus.LOADING,
+    "unloading": DriverStatus.LOADING,
+    "driving": DriverStatus.DRIVING,
+    "break": DriverStatus.BREAK,
+    "stopped": DriverStatus.DRIVING,
+    "done": DriverStatus.AVAILABLE,
+}
 
 
 def effective_order_status(

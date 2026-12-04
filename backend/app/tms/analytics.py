@@ -20,31 +20,43 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 
-from .demo import Dataset
-from .domain import CostBreakdown, LiveState, OrderStatus, Tour
-from .live import TourLive, effective_order_status, evaluate
+from ..timeplan import LOCAL_TZ
+from .dataset import Dataset
+from .domain import CostBreakdown, LiveState, OrderStatus, Tour, TourStatus
+from .execution import evaluate_tour
+from .live import TourLive, effective_order_status
 from .runtime import Snapshot
 
-_history_cache: dict[int, dict[str, TourLive]] = {}
 
-
-def history_lives(snapshot: Snapshot) -> dict[str, TourLive]:
-    """Historische Touren nach Abschluss (unveränderlich, daher zwischengespeichert)."""
-    key = id(snapshot.dataset)
-    cached = _history_cache.get(key)
+def evaluate_cached(snapshot: Snapshot, tour: Tour) -> TourLive:
+    """Auswertung vergangener Touren zwischenspeichern (unverändert, solange rev gleich)."""
+    ds = snapshot.dataset
+    if tour.service_date >= ds.day:
+        return evaluate_tour(tour, snapshot.now, snapshot.config)
+    key = (tour.id, tour.rev, ds.day, id(snapshot.config))
+    cached = ds.eval_cache.get(key)
     if cached is None:
-        _history_cache.clear()
-        cached = {
-            t.id: evaluate(t, t.planned_end + timedelta(hours=12), snapshot.config)
-            for t in snapshot.dataset.history_tours
-        }
-        _history_cache[key] = cached
+        cached = evaluate_tour(tour, snapshot.now, snapshot.config)
+        ds.eval_cache[key] = cached
     return cached
 
 
-def today_lives(snapshot: Snapshot) -> dict[str, TourLive]:
+def history_lives(snapshot: Snapshot, days: int | None = None) -> dict[str, TourLive]:
+    """Touren vor dem Betriebstag (abgeschlossen bzw. nachträglich gemeldet)."""
+    ds = snapshot.dataset
+    first = ds.day - timedelta(days=days or snapshot.config.history_days)
     return {
-        t.id: evaluate(t, snapshot.now, snapshot.config) for t in snapshot.dataset.tours.values()
+        t.id: evaluate_cached(snapshot, t)
+        for t in ds.all_tours()
+        if first <= t.service_date < ds.day and t.status != TourStatus.CANCELLED
+    }
+
+
+def today_lives(snapshot: Snapshot) -> dict[str, TourLive]:
+    ds = snapshot.dataset
+    return {
+        t.id: evaluate_tour(t, snapshot.now, snapshot.config)
+        for t in sorted(ds.tours_on(ds.day), key=lambda t: (t.planned_start, t.id))
     }
 
 
@@ -136,20 +148,23 @@ def _tour_cost(live: TourLive) -> tuple[CostBreakdown, float]:
     return live.estimated_cost, km
 
 
-def daily_stats(snapshot: Snapshot) -> dict[date, DayStats]:
+def daily_stats(snapshot: Snapshot, days: int | None = None) -> dict[date, DayStats]:
     ds = snapshot.dataset
+    span = days or snapshot.config.history_days
     out: dict[date, DayStats] = {}
-    for d in range(snapshot.config.history_days, -1, -1):
+    for d in range(span, -1, -1):
         day = ds.day - timedelta(days=d)
         out[day] = DayStats(day)
-    for live in history_lives(snapshot).values():
-        day = live.tour.planned_start.date()
-        if day in out:
+    for live in history_lives(snapshot, span).values():
+        day = live.tour.service_date
+        if day in out and live.phase != "planned":
             cost, km = _tour_cost(live)
             out[day].add(live, ds, cost, km)
     today = out[ds.day]
     today.forecast = True
     for live in today_lives(snapshot).values():
+        if live.tour.status in (TourStatus.CANCELLED, TourStatus.DRAFT):
+            continue
         cost, km = _tour_cost(live)
         today.add(live, ds, cost, km)
     return out
@@ -217,11 +232,24 @@ def compute_kpis(
     prev = _previous_operating_day(stats, ds.day)
 
     active = [lv for lv in lives.values() if lv.phase in ("in_progress", "aborted")]
-    planned = [lv for lv in lives.values() if lv.phase == "planned"]
+    planned = [
+        lv
+        for lv in lives.values()
+        if lv.phase == "planned" and lv.tour.status != TourStatus.CANCELLED
+    ]
     completed = [lv for lv in lives.values() if lv.phase == "completed"]
-    busy_drivers = {lv.tour.driver_id for lv in lives.values() if lv.phase != "completed"}
+    busy_drivers = {
+        lv.tour.driver_id
+        for lv in lives.values()
+        if lv.phase not in ("completed",) and lv.tour.status != TourStatus.CANCELLED
+    }
+    active_drivers = [d for d in ds.drivers.values() if d.active]
     available_drivers = [
-        d for d in ds.drivers.values() if d.id not in busy_drivers and d.status.value == "available"
+        d
+        for d in active_drivers
+        if d.id not in busy_drivers
+        and d.status.value == "available"
+        and d.absence_on(ds.day) is None
     ]
     order_status = effective_order_statuses(ds, lives)
     open_orders = [
@@ -232,7 +260,8 @@ def compute_kpis(
     due_today = [
         o
         for o in ds.orders.values()
-        if o.delivery_window.end.date() == ds.day and order_status[o.id] not in finished
+        if o.delivery_window.end.astimezone(LOCAL_TZ).date() == ds.day
+        and order_status[o.id] not in finished
     ]
     overdue = [
         o
@@ -263,7 +292,7 @@ def compute_kpis(
             "count",
             spark=_spark(stats, lambda s: s.vehicles),
             context={
-                "fleet": len(ds.vehicles),
+                "fleet": sum(1 for v in ds.vehicles.values() if v.active),
                 "planned": len(planned),
                 "completed": len(completed),
             },
@@ -274,8 +303,12 @@ def compute_kpis(
             "count",
             status="warning" if len(available_drivers) < 3 else "neutral",
             context={
-                "total": len(ds.drivers),
-                "absent": sum(1 for d in ds.drivers.values() if d.status.value != "available"),
+                "total": len(active_drivers),
+                "absent": sum(
+                    1
+                    for d in active_drivers
+                    if d.status.value != "available" or d.absence_on(ds.day) is not None
+                ),
             },
         ),
         _kpi(
@@ -462,3 +495,178 @@ def finance(
 
 def now_iso(dt: datetime) -> str:
     return dt.isoformat()
+
+
+# --------------------------------------------------------------------------- Zeitraumanalyse
+
+
+@dataclass
+class _Group:
+    key: str
+    label: str
+    tours: int = 0
+    deliveries: int = 0
+    on_time: int = 0
+    km: float = 0.0
+    cost: float = 0.0
+    revenue: float = 0.0
+    utilization_sum: float = 0.0
+    delay_sum: float = 0.0
+    pallets: int = 0
+
+    def view(self) -> dict[str, object]:
+        margin = self.revenue - self.cost
+        return {
+            "key": self.key,
+            "label": self.label,
+            "tours": self.tours,
+            "deliveries": self.deliveries,
+            "otd": round(self.on_time / self.deliveries * 100, 1) if self.deliveries else None,
+            "km": round(self.km, 1),
+            "cost": round(self.cost, 2),
+            "revenue": round(self.revenue, 2),
+            "margin": round(margin, 2),
+            "margin_percent": round(margin / self.revenue * 100, 1) if self.revenue else None,
+            "cost_per_km": round(self.cost / self.km, 3) if self.km else None,
+            "utilization": round(self.utilization_sum / self.tours, 1) if self.tours else None,
+            "avg_delay": round(self.delay_sum / self.tours, 1) if self.tours else None,
+            "pallets": self.pallets,
+        }
+
+
+def period_analytics(snapshot: Snapshot, first: date, last: date) -> dict[str, object]:
+    """Auswertung je Depot, Fahrer, Fahrzeugtyp und Kunde.
+
+    Kundenkosten: Tourkosten verursachungsnah nach Palettenkilometern (Paletten x
+    Straßen-km Depot -> Lieferort) auf die Aufträge der Tour geschlüsselt (Näherung,
+    vgl. Kostenträgerrechnung; [Quelle erforderlich] für die gewählte Schlüsselung).
+    """
+    from .geo import haversine_km
+
+    ds = snapshot.dataset
+    span = max(0, (ds.day - first).days)
+    lives = {**history_lives(snapshot, span or 1), **today_lives(snapshot)}
+    groups: dict[str, dict[str, _Group]] = {
+        "depot": {},
+        "driver": {},
+        "vehicle_type": {},
+        "customer": {},
+    }
+    late: list[dict[str, object]] = []
+
+    def grp(kind: str, key: str, label: str) -> _Group:
+        bucket = groups[kind]
+        if key not in bucket:
+            bucket[key] = _Group(key, label)
+        return bucket[key]
+
+    for live in lives.values():
+        t = live.tour
+        if not first <= t.service_date <= last or t.status in (
+            TourStatus.CANCELLED,
+            TourStatus.DRAFT,
+        ):
+            continue
+        if live.phase == "planned" and t.service_date < ds.day:
+            continue
+        cost, km = _tour_cost(live)
+        depot = ds.depots.get(t.depot_id)
+        driver = ds.drivers.get(t.driver_id or "")
+        vehicle = ds.vehicles.get(t.vehicle_id or "")
+        keys = [
+            ("depot", t.depot_id, depot.name if depot else t.depot_id),
+            ("driver", t.driver_id or "–", driver.name if driver else (t.driver_id or "–")),
+            (
+                "vehicle_type",
+                vehicle.type.code if vehicle else "–",
+                vehicle.type.label if vehicle else "–",
+            ),
+        ]
+        done = [s for s in live.stops if s.kind == "delivery" and s.state == "done"]
+        on_time = sum(1 for s in done if s.window_state != "late")
+        util = utilization(t, ds)
+        for kind, key, label in keys:
+            g = grp(kind, key, label)
+            g.tours += 1
+            g.deliveries += len(done)
+            g.on_time += on_time
+            g.km += km
+            g.cost += cost.total_eur
+            g.revenue += t.revenue_eur
+            g.utilization_sum += util
+            g.delay_sum += live.delay_minutes
+            g.pallets += t.load_pallets
+        # Kunden: Kosten nach Palettenkilometern geschlüsselt
+        stop_by_order = {s.order_id: s for s in live.stops if s.order_id}
+        orders = [ds.find_order(s.order_id) for s in t.stops if s.order_id]
+        orders = [o for o in orders if o is not None]
+        start = t.stops[0].location
+        weights = {
+            o.id: max(1, o.pallets)
+            * max(1.0, haversine_km(start.lat, start.lng, o.delivery.lat, o.delivery.lng))
+            for o in orders
+        }
+        total_w = sum(weights.values()) or 1.0
+        for o in orders:
+            customer = ds.customers.get(o.customer_id)
+            g = grp("customer", o.customer_id, customer.name if customer else o.customer_id)
+            g.cost += cost.total_eur * weights[o.id] / total_w
+            g.km += km * weights[o.id] / total_w
+            g.revenue += o.price_eur
+            g.pallets += o.pallets
+            st = stop_by_order.get(o.id)
+            if st is not None and st.state == "done":
+                g.deliveries += 1
+                g.on_time += 1 if st.window_state != "late" else 0
+                if st.window_state == "late" and len(late) < 200:
+                    late.append(
+                        {
+                            "order": o.number,
+                            "customer": customer.name if customer else o.customer_id,
+                            "tour": t.number,
+                            "date": t.service_date.isoformat(),
+                            "delay_minutes": st.delay_minutes,
+                            "city": st.city,
+                        }
+                    )
+    for g in groups["customer"].values():
+        g.tours = 0  # Touren sind Kunden nicht eindeutig zuordenbar
+    stats = daily_stats(snapshot, span or 1)
+    series = [
+        {
+            "date": s.day.isoformat(),
+            "tours": s.tours,
+            "deliveries": s.deliveries,
+            "otd": round(s.otd, 1) if s.otd is not None else None,
+            "cost": round(s.cost, 2),
+            "revenue": round(s.revenue, 2),
+            "km": round(s.km, 1),
+            "cost_per_km": round(s.cost_per_km, 3) if s.cost_per_km else None,
+            "utilization": round(s.utilization, 1) if s.utilization is not None else None,
+            "saved_km": round(s.saved_km, 1),
+            "forecast": s.forecast,
+        }
+        for d, s in sorted(stats.items())
+        if first <= d <= last
+    ]
+    late.sort(key=lambda r: -float(r["delay_minutes"]))  # type: ignore[arg-type]
+    return {
+        "from": first.isoformat(),
+        "to": last.isoformat(),
+        "series": series,
+        "by_depot": sorted(
+            (g.view() for g in groups["depot"].values()), key=lambda r: str(r["label"])
+        ),
+        "by_driver": sorted(
+            (g.view() for g in groups["driver"].values()), key=lambda r: str(r["label"])
+        ),
+        "by_vehicle_type": sorted(
+            (g.view() for g in groups["vehicle_type"].values()), key=lambda r: str(r["label"])
+        ),
+        "by_customer": sorted(
+            (g.view() for g in groups["customer"].values()),
+            key=lambda r: -float(r["revenue"]),  # type: ignore[arg-type]
+        ),
+        "late_deliveries": late[:50],
+        "cost_allocation": "Kundenkosten nach Palettenkilometern geschlüsselt (Näherung)",
+    }

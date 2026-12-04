@@ -94,7 +94,12 @@ CUSTOMERS: list[tuple[str, str, str]] = [
     ("Albtrauf Antriebe GmbH", "Maschinenbau", "D-STR"),
     ("Leinebrück Kunststoff GmbH", "Automotive Tier 2", "D-HAJ"),
     ("Weserhorn Interieur GmbH", "Automotive Tier 1", "D-HAJ"),
+    ("Bergland Kabelsysteme GmbH", "Automotive Tier 2", "D-KOE"),
+    ("Wetterau Sitzsysteme GmbH", "Automotive Tier 1", "D-FRA"),
 ]
+
+# Überschaubarer Demobetrieb: zwei Depots mit je fünf Fahrern
+DEMO_DEPOTS = ("D-KOE", "D-FRA")
 
 STREETS = [
     "Industriestraße",

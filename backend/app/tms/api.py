@@ -1,119 +1,1083 @@
-"""REST-Schnittstellen des TMS unter /api/tms (lesend; Datenquelle siehe ``runtime``).
+"""REST-Schnittstellen des TMS unter /api/tms.
 
-Alle Antworten tragen ``meta.source`` und ``meta.simulated``, damit Demo- und
-Produktivdaten im Frontend eindeutig unterscheidbar sind. Diese Endpunkte lösen keine
-kostenpflichtigen Abfragen bei Karten- oder Routinganbietern aus.
+- Anmeldung: ``Authorization: Bearer <Token>`` (siehe ``auth``). Demo-Sitzungen arbeiten
+  in einer eigenen Sandbox, Betriebssitzungen im gemeinsamen, persistenten Bereich.
+- Rollen und Rechte: ``auth.PERMISSIONS``; jede schreibende Aktion wird protokolliert.
+- Alle Antworten tragen ``meta.source``/``meta.simulated`` (Kennzeichnung simulierter Daten).
+- Keine Abfragen bei kostenpflichtigen Karten- oder Routinganbietern; die Adresssuche
+  nutzt das Ortsverzeichnis bzw. optional OpenStreetMap Nominatim (kostenfrei).
 """
 
 from __future__ import annotations
 
-from datetime import date
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import date, datetime
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
 
+from ..security import RateLimiter, client_ip
+from ..timeplan import LOCAL_TZ
+from . import commands as cmd
+from . import operations as ops
+from . import proposals as prop
 from .alerts import detect
 from .analytics import (
     compute_kpis,
     daily_stats,
     effective_order_statuses,
     finance,
+    period_analytics,
     period_range,
     today_lives,
 )
-from .runtime import Runtime, Snapshot, get_runtime
-from .views import driver_rows, order_rows, tour_detail, tour_row, vehicle_rows
+from .auth import (
+    PERMISSIONS,
+    ROLE_LABELS,
+    Principal,
+    check_password,
+    hash_password,
+    issue_token,
+    setup_state,
+    validate_password,
+    verify_token,
+)
+from .commands import TmsError
+from .config import EDITABLE_SETTINGS, config_to_dict
+from .domain import Role, TourStatus
+from .execution import evaluate_tour
+from .geocode import nominatim_enabled, search
+from .runtime import Actor, Runtime, SimClock, Snapshot, Workspace, get_runtime
+from .schemas import (
+    AbsenceIn,
+    ActivityIn,
+    AutoPlanIn,
+    CustomerIn,
+    DemoLoginIn,
+    DepotIn,
+    DriverIn,
+    DriverIncidentIn,
+    IncidentActionIn,
+    LoginIn,
+    MaintenanceIn,
+    OrderIn,
+    OrderStatusIn,
+    PasswordChangeIn,
+    PositionIn,
+    ReasonIn,
+    ReplacementIn,
+    ScenarioIn,
+    SettingsIn,
+    SimControlIn,
+    StopCompleteIn,
+    StopFailIn,
+    TourIn,
+    TourOrdersIn,
+    TourPatch,
+    UserIn,
+    UserPatch,
+    VehicleIn,
+)
+from .views import customer_rows, driver_rows, order_rows, tour_detail, tour_row, vehicle_rows
 
 router = APIRouter(prefix="/api/tms", tags=["tms"])
+login_limiter = RateLimiter()
+geocode_limiter = RateLimiter()
 
 
-def get_snapshot(runtime: Annotated[Runtime, Depends(get_runtime)]) -> Snapshot:
-    return runtime.snapshot()
+# =========================================================================== Kontext
 
 
-SnapshotDep = Annotated[Snapshot, Depends(get_snapshot)]
+@dataclass
+class Ctx:
+    principal: Principal
+    ws: Workspace
+    runtime: Runtime
+
+    @property
+    def actor(self) -> Actor:
+        return Actor(user=self.principal.name, role=self.principal.role.value)
+
+    def read(self) -> Snapshot:
+        return self.ws.snapshot()
+
+
+def _principal(authorization: Annotated[str | None, Header()] = None) -> Principal:
+    token = (authorization or "").removeprefix("Bearer ").strip()
+    principal = verify_token(token) if token else None
+    if principal is None:
+        raise HTTPException(status_code=401, detail="Anmeldung erforderlich oder abgelaufen")
+    return principal
+
+
+def _ctx(
+    principal: Annotated[Principal, Depends(_principal)],
+    runtime: Annotated[Runtime, Depends(get_runtime)],
+) -> Ctx:
+    if principal.workspace == "demo":
+        _, ws, _ = runtime.demo.sandbox(principal.sid)
+        return Ctx(principal, ws, runtime)
+    ws = runtime.live.workspace()
+    user = ws.dataset.users.get(principal.user_id or "")
+    if user is None or not user.active:
+        raise HTTPException(status_code=401, detail="Benutzerkonto ist nicht (mehr) aktiv")
+    if user.role != principal.role:
+        raise HTTPException(status_code=401, detail="Rolle wurde geändert – bitte neu anmelden")
+    return Ctx(principal, ws, runtime)
+
+
+def need(permission: str) -> Callable[..., Ctx]:
+    def dep(ctx: Annotated[Ctx, Depends(_ctx)]) -> Ctx:
+        if not ctx.principal.can(permission):
+            raise HTTPException(status_code=403, detail="Keine Berechtigung für diese Aktion")
+        return ctx
+
+    return dep
+
+
+Read = Annotated[Ctx, Depends(need("read"))]
+Finance = Annotated[Ctx, Depends(need("finance"))]
+Orders = Annotated[Ctx, Depends(need("orders"))]
+Dispatch = Annotated[Ctx, Depends(need("dispatch"))]
+MasterData = Annotated[Ctx, Depends(need("masterdata"))]
+Customers = Annotated[Ctx, Depends(need("customers"))]
+Incidents = Annotated[Ctx, Depends(need("incidents"))]
+Simulation = Annotated[Ctx, Depends(need("simulation"))]
+Settings = Annotated[Ctx, Depends(need("settings"))]
+Users = Annotated[Ctx, Depends(need("users"))]
+Audit = Annotated[Ctx, Depends(need("audit"))]
+DriverApp = Annotated[Ctx, Depends(need("driver_app"))]
+AnyUser = Annotated[Ctx, Depends(_ctx)]
 
 
 def _meta(s: Snapshot) -> dict[str, object]:
+    clock = s.clock
     return {
         "source": s.dataset.source,
-        "simulated": s.dataset.source == "demo",
+        "simulated": s.dataset.simulated,
         "day": s.dataset.day.isoformat(),
         "now": s.now.isoformat(),
-        "clock": {"running": s.clock.running, "speed": s.clock.speed},
+        "clock": {
+            "running": clock.running,
+            "speed": clock.speed,
+            "controllable": clock.controllable,
+        },
         "generated_at": s.dataset.generated_at.isoformat(),
         "routing": "geschätzt (Luftlinie × Umwegfaktor), keine Anbieterabfragen",
     }
 
 
-@router.get("/overview")
-def overview(s: SnapshotDep) -> dict[str, object]:
-    ds = s.dataset
-    lives = today_lives(s)
-    stats = daily_stats(s)
-    statuses = effective_order_statuses(ds, lives)
-    tours = sorted(lives.values(), key=lambda lv: (lv.tour.planned_start, lv.tour.id))
+def _lock(ctx: Ctx):  # noqa: ANN202
+    return ctx.ws.lock
+
+
+def install(app: FastAPI) -> None:
+    @app.exception_handler(TmsError)
+    async def _tms_error(_: Request, exc: TmsError) -> JSONResponse:
+        return JSONResponse(status_code=exc.status, content={"detail": exc.message})
+
+    app.include_router(router)
+
+
+# =========================================================================== Anmeldung
+
+
+def _session(p: Principal) -> dict[str, object]:
     return {
-        "meta": _meta(s),
-        "kpis": compute_kpis(s, lives, stats),
-        "tours": [tour_row(lv, ds) for lv in tours],
-        "vehicles": vehicle_rows(ds, lives),
-        "drivers": driver_rows(ds, lives),
-        "notifications": detect(ds, lives, statuses, s.now, s.config),
-        "depots": [
-            {"id": d.id, "name": d.name, "lat": d.location.lat, "lng": d.location.lng}
-            for d in ds.depots.values()
-        ],
-        "orders_summary": {
-            status.value: sum(1 for v in statuses.values() if v == status)
-            for status in set(statuses.values())
-        },
+        "token": issue_token(p),
+        "principal": _principal_view(p),
     }
+
+
+def _principal_view(p: Principal) -> dict[str, object]:
+    return {
+        "workspace": p.workspace,
+        "role": p.role.value,
+        "role_label": ROLE_LABELS[p.role],
+        "name": p.name,
+        "user_id": p.user_id,
+        "driver_id": p.driver_id,
+        "sid": p.sid,
+        "permissions": sorted(k for k, roles in PERMISSIONS.items() if p.role in roles),
+    }
+
+
+@router.get("/auth/config")
+def auth_config(runtime: Annotated[Runtime, Depends(get_runtime)]) -> dict[str, object]:
+    try:
+        live = setup_state(runtime.live.workspace())
+    except Exception:  # Speicher nicht erreichbar: Demo bleibt nutzbar
+        live = "unavailable"
+    return {
+        "demo": True,
+        "live": live,
+        "roles": [{"role": r.value, "label": ROLE_LABELS[r]} for r in Role],
+        "geocoder": "nominatim" if nominatim_enabled() else "gazetteer",
+    }
+
+
+@router.post("/auth/demo")
+def demo_login(
+    body: DemoLoginIn, runtime: Annotated[Runtime, Depends(get_runtime)]
+) -> dict[str, object]:
+    sid, ws, created = runtime.demo.sandbox(body.sid)
+    role = Role(body.role)
+    driver_id = None
+    name = f"Demo – {ROLE_LABELS[role]}"
+    if role == Role.DRIVER:
+        ds = ws.dataset
+        driver_id = body.driver_id
+        if driver_id is None:
+            today = [t for t in ds.tours_on(ds.day) if t.status != TourStatus.CANCELLED]
+            today.sort(key=lambda t: t.planned_start, reverse=True)
+            driver_id = today[0].driver_id if today else next(iter(ds.drivers), None)
+        if driver_id not in ds.drivers:
+            raise HTTPException(status_code=422, detail="Fahrer nicht gefunden")
+        name = f"{ds.drivers[driver_id].name} (Demo)"
+    p = Principal(workspace="demo", role=role, name=name, driver_id=driver_id, sid=sid)
+    return {**_session(p), "sandbox_created": created}
+
+
+@router.post("/auth/login")
+def login(
+    body: LoginIn, request: Request, runtime: Annotated[Runtime, Depends(get_runtime)]
+) -> dict[str, object]:
+    login_limiter.check(client_ip(request), per_minute=8, per_day=0)
+    ws = runtime.live.workspace()
+    email = body.email.strip().lower()
+    with ws.lock:
+        user = next((u for u in ws.dataset.users.values() if u.email == email), None)
+        # Prüfung auch ohne Treffer (gleiche Laufzeit, keine Benutzeraufzählung)
+        ok = check_password(body.password, user.password_hash if user else hash_dummy())
+        if user is None or not ok or not user.active:
+            raise HTTPException(status_code=401, detail="E-Mail oder Passwort ist falsch")
+        user.last_login = datetime.now(LOCAL_TZ)
+        ws.mark("users", user)
+        ws.flush()
+    p = Principal(
+        workspace="live", role=user.role, name=user.name, user_id=user.id, driver_id=user.driver_id
+    )
+    return _session(p)
+
+
+_DUMMY: list[str] = []
+
+
+def hash_dummy() -> str:
+    if not _DUMMY:
+        _DUMMY.append(hash_password("dummy-password-0000"))
+    return _DUMMY[0]
+
+
+@router.get("/auth/me")
+def me(ctx: AnyUser) -> dict[str, object]:
+    return {"principal": _principal_view(ctx.principal), "meta": _meta(ctx.read())}
+
+
+@router.post("/auth/password")
+def change_password(body: PasswordChangeIn, ctx: AnyUser) -> dict[str, bool]:
+    if ctx.principal.workspace != "live":
+        raise HTTPException(status_code=409, detail="In der Demo gibt es keine Passwörter")
+    try:
+        validate_password(body.new)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    with ctx.ws.change(ctx.actor, "password_change", "user", ctx.principal.user_id) as s:
+        user = s.dataset.users[ctx.principal.user_id or ""]
+        if not check_password(body.current, user.password_hash):
+            raise TmsError("Aktuelles Passwort ist falsch", 403)
+        user.password_hash = hash_password(body.new)
+        s.mark("users", user)
+    return {"ok": True}
+
+
+# =========================================================================== Lesen
+
+
+@router.get("/overview")
+def overview(ctx: Read) -> dict[str, object]:
+    with _lock(ctx):
+        s = ctx.read()
+        ds = s.dataset
+        lives = today_lives(s)
+        stats = daily_stats(s)
+        statuses = effective_order_statuses(ds, lives)
+        visible = [
+            lv
+            for lv in lives.values()
+            if lv.tour.status not in (TourStatus.DRAFT, TourStatus.CANCELLED)
+        ]
+        tours = sorted(visible, key=lambda lv: (lv.tour.planned_start, lv.tour.id))
+        alerts = detect(ds, {lv.tour.id: lv for lv in visible}, statuses, s.now, s.config)
+        incidents = ops.merge_incidents(ds, alerts)
+        prop.expire(s)
+        return {
+            "meta": _meta(s),
+            "kpis": compute_kpis(s, {lv.tour.id: lv for lv in visible}, stats),
+            "tours": [tour_row(lv, ds) for lv in tours],
+            "vehicles": vehicle_rows(ds, lives, s.now),
+            "drivers": driver_rows(ds, lives, s.now),
+            "notifications": [i for i in incidents if i["status"] != "resolved"],
+            "depots": [
+                {"id": d.id, "name": d.name, "lat": d.location.lat, "lng": d.location.lng}
+                for d in ds.depots.values()
+            ],
+            "orders_summary": {
+                status.value: sum(1 for v in statuses.values() if v == status)
+                for status in set(statuses.values())
+            },
+            "pending_proposals": sum(1 for p in ds.proposals.values() if p.status == "pending"),
+        }
+
+
+PeriodParam = Literal["today", "yesterday", "week", "month", "custom"]
+
+
+def _period(s: Snapshot, period: str, start: date | None, end: date | None) -> tuple[date, date]:
+    try:
+        return period_range(period, s.dataset.day, start, end)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @router.get("/finance")
 def finance_view(
-    s: SnapshotDep,
-    period: Literal["today", "yesterday", "week", "month", "custom"] = "today",
+    ctx: Finance,
+    period: PeriodParam = "today",
     start: Annotated[date | None, Query(alias="from")] = None,
     end: Annotated[date | None, Query(alias="to")] = None,
 ) -> dict[str, object]:
-    try:
-        first, last = period_range(period, s.dataset.day, start, end)
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    return {"meta": _meta(s), "period": period, **finance(s, daily_stats(s), first, last)}
+    with _lock(ctx):
+        s = ctx.read()
+        first, last = _period(s, period, start, end)
+        return {"meta": _meta(s), "period": period, **finance(s, daily_stats(s), first, last)}
+
+
+@router.get("/analytics")
+def analytics_view(
+    ctx: Finance,
+    period: PeriodParam = "month",
+    start: Annotated[date | None, Query(alias="from")] = None,
+    end: Annotated[date | None, Query(alias="to")] = None,
+) -> dict[str, object]:
+    with _lock(ctx):
+        s = ctx.read()
+        first, last = _period(s, period, start, end)
+        if (last - first).days > 120:
+            raise HTTPException(status_code=422, detail="Zeitraum höchstens 120 Tage")
+        return {"meta": _meta(s), "period": period, **period_analytics(s, first, last)}
+
+
+def _tour_view(s: Snapshot, tour_id: str) -> dict[str, object]:
+    tour = s.dataset.tours.get(tour_id)
+    if tour is None:
+        hist = next((t for t in s.dataset.history_tours if t.id == tour_id), None)
+        if hist is None:
+            raise HTTPException(status_code=404, detail="Tour nicht gefunden")
+        tour = hist
+    live = evaluate_tour(tour, s.now, s.config)
+    return tour_detail(live, s.dataset)
+
+
+@router.get("/tours")
+def tours(ctx: Read, day: Annotated[date | None, Query(alias="date")] = None) -> dict[str, object]:
+    with _lock(ctx):
+        s = ctx.read()
+        target = day or s.dataset.day
+        rows = [
+            tour_row(evaluate_tour(t, s.now, s.config), s.dataset)
+            for t in sorted(s.dataset.tours_on(target), key=lambda t: (t.planned_start, t.id))
+        ]
+        return {"meta": _meta(s), "date": target.isoformat(), "tours": rows}
 
 
 @router.get("/tours/{tour_id}")
-def tour(tour_id: str, s: SnapshotDep) -> dict[str, object]:
-    lives = today_lives(s)
-    live = lives.get(tour_id)
-    if live is None:
-        raise HTTPException(status_code=404, detail="Tour nicht gefunden")
-    return {"meta": _meta(s), "tour": tour_detail(live, s.dataset)}
+def tour(tour_id: str, ctx: Read) -> dict[str, object]:
+    with _lock(ctx):
+        s = ctx.read()
+        return {"meta": _meta(s), "tour": _tour_view(s, tour_id)}
+
+
+@router.get("/dispatch")
+def dispatch(
+    ctx: Read, day: Annotated[date | None, Query(alias="date")] = None
+) -> dict[str, object]:
+    """Disposition eines Tages: Touren (Gantt), Ressourcen und offene Aufträge."""
+    with _lock(ctx):
+        s = ctx.read()
+        ds = s.dataset
+        target = day or ds.day
+        lives = {t.id: evaluate_tour(t, s.now, s.config) for t in ds.tours_on(target)}
+        statuses = effective_order_statuses(ds, lives)
+        orders = [
+            r
+            for r in order_rows(ds, statuses)
+            if str(r["delivery_window_start"])[:10] == target.isoformat()
+            or (
+                r["planning_status"] in ("new", "open")
+                and str(r["delivery_window_start"])[:10] > target.isoformat()
+            )
+        ]
+        return {
+            "meta": _meta(s),
+            "date": target.isoformat(),
+            "tours": [
+                tour_row(lv, ds)
+                for lv in sorted(lives.values(), key=lambda lv: (lv.tour.planned_start, lv.tour.id))
+            ],
+            "vehicles": [
+                {
+                    "id": v.id,
+                    "plate": v.plate,
+                    "type": v.type.label,
+                    "type_code": v.type.code,
+                    "depot_id": v.depot_id,
+                    "availability": v.availability.value,
+                    "pallets": v.type.pallets,
+                    "payload_kg": v.type.payload_kg,
+                    "license_class": v.type.license_class,
+                    "driver_id": v.driver_id,
+                    "active": v.active,
+                }
+                for v in sorted(ds.vehicles.values(), key=lambda v: (v.depot_id, v.id))
+            ],
+            "drivers": [
+                {
+                    "id": d.id,
+                    "name": d.name,
+                    "depot_id": d.depot_id,
+                    "license_classes": d.license_classes,
+                    "shift_start": d.shift_start,
+                    "shift_end": d.shift_end,
+                    "vehicle_id": d.vehicle_id,
+                    "absence": (a.reason if (a := d.absence_on(target)) else None),
+                    "status": d.status.value,
+                    "active": d.active,
+                }
+                for d in sorted(ds.drivers.values(), key=lambda d: (d.depot_id, d.id))
+            ],
+            "depots": [
+                {
+                    "id": d.id,
+                    "name": d.name,
+                    "opening_from": d.opening_from,
+                    "opening_to": d.opening_to,
+                    "active": d.active,
+                }
+                for d in ds.depots.values()
+            ],
+            "orders": orders,
+        }
 
 
 @router.get("/orders")
-def orders(s: SnapshotDep) -> dict[str, object]:
-    lives = today_lives(s)
-    statuses = effective_order_statuses(s.dataset, lives)
-    return {"meta": _meta(s), "orders": order_rows(s.dataset, statuses)}
+def orders(ctx: Read) -> dict[str, object]:
+    with _lock(ctx):
+        s = ctx.read()
+        lives = {
+            t.id: evaluate_tour(t, s.now, s.config)
+            for t in s.dataset.tours.values()
+            if t.service_date >= s.dataset.day
+        }
+        statuses = effective_order_statuses(s.dataset, lives)
+        return {"meta": _meta(s), "orders": order_rows(s.dataset, statuses)}
 
 
 @router.get("/drivers")
-def drivers(s: SnapshotDep) -> dict[str, object]:
-    return {"meta": _meta(s), "drivers": driver_rows(s.dataset, today_lives(s))}
+def drivers(ctx: Read) -> dict[str, object]:
+    with _lock(ctx):
+        s = ctx.read()
+        return {"meta": _meta(s), "drivers": driver_rows(s.dataset, today_lives(s), s.now)}
 
 
 @router.get("/vehicles")
-def vehicles(s: SnapshotDep) -> dict[str, object]:
-    return {"meta": _meta(s), "vehicles": vehicle_rows(s.dataset, today_lives(s))}
+def vehicles(ctx: Read) -> dict[str, object]:
+    with _lock(ctx):
+        s = ctx.read()
+        return {
+            "meta": _meta(s),
+            "vehicles": vehicle_rows(s.dataset, today_lives(s), s.now),
+            "vehicle_types": [vt.model_dump() for vt in s.config.vehicle_types],
+        }
 
 
 @router.get("/customers")
-def customers(s: SnapshotDep) -> dict[str, object]:
+def customers(ctx: Read) -> dict[str, object]:
+    with _lock(ctx):
+        s = ctx.read()
+        return {"meta": _meta(s), "customers": customer_rows(s.dataset)}
+
+
+@router.get("/depots")
+def depots(ctx: Read) -> dict[str, object]:
+    with _lock(ctx):
+        s = ctx.read()
+        return {
+            "meta": _meta(s),
+            "depots": [d.model_dump(mode="json") for d in s.dataset.depots.values()],
+        }
+
+
+@router.get("/incidents")
+def incidents(ctx: Read) -> dict[str, object]:
+    with _lock(ctx):
+        s = ctx.read()
+        ds = s.dataset
+        lives = today_lives(s)
+        statuses = effective_order_statuses(ds, lives)
+        visible = {
+            k: v
+            for k, v in lives.items()
+            if v.tour.status not in (TourStatus.DRAFT, TourStatus.CANCELLED)
+        }
+        alerts = detect(ds, visible, statuses, s.now, s.config)
+        return {"meta": _meta(s), "incidents": ops.merge_incidents(ds, alerts)}
+
+
+def _proposal_view(p) -> dict[str, object]:  # noqa: ANN001
+    return {
+        "id": p.id,
+        "kind": p.kind,
+        "title": p.title,
+        "status": p.status,
+        "created_at": p.created_at.isoformat(),
+        "created_by": p.created_by,
+        "tour_id": p.tour_id,
+        "summary": p.summary,
+        "unassigned": p.unassigned,
+        "decided_at": p.decided_at.isoformat() if p.decided_at else None,
+        "decided_by": p.decided_by,
+        "tours": [
+            {
+                "id": t.id,
+                "number": t.number,
+                "driver_id": t.driver_id,
+                "vehicle_id": t.vehicle_id,
+                "planned_start": t.planned_start.isoformat(),
+                "planned_end": t.planned_end.isoformat(),
+                "distance_km": t.distance_km,
+                "cost": t.planned_cost.total_eur,
+                "revenue": t.revenue_eur,
+                "pallets": t.load_pallets,
+                "window_violations": t.window_violations_planned,
+                "stops": [
+                    {
+                        "kind": x.kind,
+                        "order_id": x.order_id,
+                        "name": x.location.name,
+                        "city": x.location.city,
+                        "arrival": x.planned_arrival.isoformat(),
+                        "exec_status": x.exec_status,
+                        "window_end": x.window.end.isoformat() if x.window else None,
+                        "lat": x.location.lat,
+                        "lng": x.location.lng,
+                    }
+                    for x in t.stops
+                ],
+            }
+            for t in p.tours
+        ],
+    }
+
+
+@router.get("/proposals")
+def proposals(ctx: Read, status: str | None = None) -> dict[str, object]:
+    with ctx.ws.lock:
+        s = ctx.read()
+        prop.expire(s)
+        ctx.ws.flush()
+        items = sorted(s.dataset.proposals.values(), key=lambda p: p.created_at, reverse=True)
+        if status:
+            items = [p for p in items if p.status == status]
+        return {"meta": _meta(s), "proposals": [_proposal_view(p) for p in items[:100]]}
+
+
+@router.get("/audit")
+def audit(ctx: Audit, limit: Annotated[int, Query(ge=1, le=2000)] = 300) -> dict[str, object]:
+    with _lock(ctx):
+        s = ctx.read()
+        entries = list(reversed(s.dataset.audit[-limit:]))
+        return {"meta": _meta(s), "entries": [e.model_dump(mode="json") for e in entries]}
+
+
+@router.get("/settings")
+def settings(ctx: Read) -> dict[str, object]:
+    s = ctx.read()
     return {
         "meta": _meta(s),
-        "customers": [c.model_dump(mode="json") for c in s.dataset.customers.values()],
+        "settings": config_to_dict(s.config),
+        "limits": {k: {"min": lo, "max": hi} for k, (lo, hi) in EDITABLE_SETTINGS.items()},
+        "storage": ctx.ws.persistence.name if ctx.ws.persistence else "sandbox (flüchtig)",
+        "geocoder": "nominatim" if nominatim_enabled() else "gazetteer",
     }
+
+
+@router.get("/users")
+def users(ctx: Users) -> dict[str, object]:
+    s = ctx.read()
+    return {"meta": _meta(s), "users": [ops.user_view(u) for u in s.dataset.users.values()]}
+
+
+@router.get("/geocode")
+def geocode(
+    request: Request,
+    ctx: Read,
+    q: Annotated[str, Query(min_length=2, max_length=160)],
+) -> dict[str, object]:
+    geocode_limiter.check(client_ip(request), per_minute=30, per_day=0)
+    return search(q)
+
+
+@router.get("/orders/{order_id}/notification")
+def notification(order_id: str, ctx: Orders) -> dict[str, object]:
+    with _lock(ctx):
+        return ops.notification_draft(ctx.read(), order_id)
+
+
+class NotifiedIn(BaseModel):
+    subject: str | None = Field(None, max_length=200)
+
+
+@router.post("/orders/{order_id}/notification")
+def notification_sent(order_id: str, body: NotifiedIn, ctx: Orders) -> dict[str, bool]:
+    with ctx.ws.change(ctx.actor, "notify_customer", "order", order_id) as s:
+        ops.mark_notified(s, order_id, body.subject)
+    return {"ok": True}
+
+
+# =========================================================================== Stammdaten
+
+
+def _ok(s: Snapshot, **payload: object) -> dict[str, object]:
+    return {"meta": _meta(s), **payload}
+
+
+@router.post("/customers", status_code=201)
+def customer_create(body: CustomerIn, ctx: Customers) -> dict[str, object]:
+    with ctx.ws.change(ctx.actor, "create", "customer") as s:
+        c = cmd.save_customer(s, body)
+    return _ok(s, customer=c.model_dump(mode="json"))
+
+
+@router.put("/customers/{customer_id}")
+def customer_update(customer_id: str, body: CustomerIn, ctx: Customers) -> dict[str, object]:
+    with ctx.ws.change(ctx.actor, "update", "customer", customer_id) as s:
+        c = cmd.save_customer(s, body, customer_id)
+    return _ok(s, customer=c.model_dump(mode="json"))
+
+
+@router.delete("/customers/{customer_id}")
+def customer_delete(customer_id: str, ctx: Customers) -> dict[str, object]:
+    with ctx.ws.change(ctx.actor, "delete", "customer", customer_id) as s:
+        cmd.delete_customer(s, customer_id)
+    return _ok(s, deleted=customer_id)
+
+
+@router.post("/depots", status_code=201)
+def depot_create(body: DepotIn, ctx: MasterData) -> dict[str, object]:
+    with ctx.ws.change(ctx.actor, "create", "depot") as s:
+        d = cmd.save_depot(s, body)
+    return _ok(s, depot=d.model_dump(mode="json"))
+
+
+@router.put("/depots/{depot_id}")
+def depot_update(depot_id: str, body: DepotIn, ctx: MasterData) -> dict[str, object]:
+    with ctx.ws.change(ctx.actor, "update", "depot", depot_id) as s:
+        d = cmd.save_depot(s, body, depot_id)
+    return _ok(s, depot=d.model_dump(mode="json"))
+
+
+@router.delete("/depots/{depot_id}")
+def depot_delete(depot_id: str, ctx: MasterData) -> dict[str, object]:
+    with ctx.ws.change(ctx.actor, "delete", "depot", depot_id) as s:
+        cmd.delete_depot(s, depot_id)
+    return _ok(s, deleted=depot_id)
+
+
+@router.post("/vehicles", status_code=201)
+def vehicle_create(body: VehicleIn, ctx: MasterData) -> dict[str, object]:
+    with ctx.ws.change(ctx.actor, "create", "vehicle") as s:
+        v = cmd.save_vehicle(s, body)
+    return _ok(s, vehicle=v.model_dump(mode="json"))
+
+
+@router.put("/vehicles/{vehicle_id}")
+def vehicle_update(vehicle_id: str, body: VehicleIn, ctx: MasterData) -> dict[str, object]:
+    with ctx.ws.change(ctx.actor, "update", "vehicle", vehicle_id) as s:
+        v = cmd.save_vehicle(s, body, vehicle_id)
+    return _ok(s, vehicle=v.model_dump(mode="json"))
+
+
+@router.delete("/vehicles/{vehicle_id}")
+def vehicle_delete(vehicle_id: str, ctx: MasterData) -> dict[str, object]:
+    with ctx.ws.change(ctx.actor, "delete", "vehicle", vehicle_id) as s:
+        cmd.delete_vehicle(s, vehicle_id)
+    return _ok(s, deleted=vehicle_id)
+
+
+@router.post("/vehicles/{vehicle_id}/maintenance")
+def vehicle_maintenance(vehicle_id: str, body: MaintenanceIn, ctx: MasterData) -> dict[str, object]:
+    with ctx.ws.change(ctx.actor, "maintenance", "vehicle", vehicle_id, body.kind) as s:
+        v = cmd.add_maintenance(s, vehicle_id, body)
+    return _ok(s, vehicle=v.model_dump(mode="json"))
+
+
+@router.post("/drivers", status_code=201)
+def driver_create(body: DriverIn, ctx: MasterData) -> dict[str, object]:
+    with ctx.ws.change(ctx.actor, "create", "driver") as s:
+        d = cmd.save_driver(s, body)
+    return _ok(s, driver=d.model_dump(mode="json"))
+
+
+@router.put("/drivers/{driver_id}")
+def driver_update(driver_id: str, body: DriverIn, ctx: MasterData) -> dict[str, object]:
+    with ctx.ws.change(ctx.actor, "update", "driver", driver_id) as s:
+        d = cmd.save_driver(s, body, driver_id)
+    return _ok(s, driver=d.model_dump(mode="json"))
+
+
+@router.delete("/drivers/{driver_id}")
+def driver_delete(driver_id: str, ctx: MasterData) -> dict[str, object]:
+    with ctx.ws.change(ctx.actor, "delete", "driver", driver_id) as s:
+        cmd.delete_driver(s, driver_id)
+    return _ok(s, deleted=driver_id)
+
+
+@router.post("/drivers/{driver_id}/absences")
+def absence_add(driver_id: str, body: AbsenceIn, ctx: MasterData) -> dict[str, object]:
+    with ctx.ws.change(ctx.actor, "absence_add", "driver", driver_id, body.reason) as s:
+        d = cmd.add_absence(s, driver_id, body)
+    return _ok(s, driver=d.model_dump(mode="json"))
+
+
+@router.delete("/drivers/{driver_id}/absences/{index}")
+def absence_remove(driver_id: str, index: int, ctx: MasterData) -> dict[str, object]:
+    with ctx.ws.change(ctx.actor, "absence_remove", "driver", driver_id) as s:
+        d = cmd.remove_absence(s, driver_id, index)
+    return _ok(s, driver=d.model_dump(mode="json"))
+
+
+# =========================================================================== Aufträge
+
+
+@router.post("/orders", status_code=201)
+def order_create(body: OrderIn, ctx: Orders) -> dict[str, object]:
+    with ctx.ws.change(ctx.actor, "create", "order") as s:
+        o = cmd.create_order(s, body)
+    return _ok(s, order=o.model_dump(mode="json"))
+
+
+@router.put("/orders/{order_id}")
+def order_update(order_id: str, body: OrderIn, ctx: Orders) -> dict[str, object]:
+    with ctx.ws.change(ctx.actor, "update", "order", order_id) as s:
+        o = cmd.update_order(s, order_id, body)
+    return _ok(s, order=o.model_dump(mode="json"))
+
+
+@router.post("/orders/{order_id}/status")
+def order_status(order_id: str, body: OrderStatusIn, ctx: Orders) -> dict[str, object]:
+    with ctx.ws.change(ctx.actor, f"status_{body.status}", "order", order_id, body.note) as s:
+        o = cmd.set_order_status(s, order_id, body.status, body.note)
+    return _ok(s, order=o.model_dump(mode="json"))
+
+
+class ImportIn(BaseModel):
+    content: str = Field(min_length=1, max_length=500_000)
+    dry_run: bool = True
+
+
+@router.post("/orders/import")
+def order_import(body: ImportIn, ctx: Orders) -> dict[str, object]:
+    with ctx.ws.change(ctx.actor, "import", "order", audit=not body.dry_run) as s:
+        result = cmd.import_orders_csv(s, body.content, body.dry_run)
+    return _ok(s, **result)
+
+
+# =========================================================================== Touren
+
+
+def _tour_response(
+    s: Snapshot, tour_id: str, warnings: list[str] | None = None
+) -> dict[str, object]:
+    return _ok(s, tour=_tour_view(s, tour_id), warnings=warnings or [])
+
+
+@router.post("/tours/preview")
+def tour_preview(body: TourIn, ctx: Dispatch, tour_id: str | None = None) -> dict[str, object]:
+    with _lock(ctx):
+        s = ctx.read()
+        return _ok(s, **cmd.preview_tour(s, body, tour_id))
+
+
+@router.post("/tours", status_code=201)
+def tour_create(body: TourIn, ctx: Dispatch) -> dict[str, object]:
+    with ctx.ws.change(ctx.actor, "create", "tour") as s:
+        t, warnings = cmd.create_tour(s, body)
+    return _tour_response(s, t.id, warnings)
+
+
+@router.patch("/tours/{tour_id}")
+def tour_update(tour_id: str, body: TourPatch, ctx: Dispatch) -> dict[str, object]:
+    with ctx.ws.change(ctx.actor, "update", "tour", tour_id) as s:
+        t, warnings = cmd.update_tour(s, tour_id, body)
+    return _tour_response(s, t.id, warnings)
+
+
+@router.post("/tours/{tour_id}/orders")
+def tour_orders(tour_id: str, body: TourOrdersIn, ctx: Dispatch) -> dict[str, object]:
+    detail = f"+{len(body.add)} / -{len(body.remove)} Aufträge"
+    with ctx.ws.change(ctx.actor, "change_orders", "tour", tour_id, detail) as s:
+        t, warnings = cmd.change_tour_orders(s, tour_id, body.add, body.remove, body.optimize)
+    return _tour_response(s, t.id, warnings)
+
+
+@router.post("/tours/{tour_id}/release")
+def tour_release(tour_id: str, ctx: Dispatch) -> dict[str, object]:
+    with ctx.ws.change(ctx.actor, "release", "tour", tour_id) as s:
+        cmd.release_tour(s, tour_id)
+    return _tour_response(s, tour_id)
+
+
+@router.post("/tours/{tour_id}/unrelease")
+def tour_unrelease(tour_id: str, ctx: Dispatch) -> dict[str, object]:
+    with ctx.ws.change(ctx.actor, "unrelease", "tour", tour_id) as s:
+        cmd.unrelease_tour(s, tour_id)
+    return _tour_response(s, tour_id)
+
+
+@router.post("/tours/{tour_id}/cancel")
+def tour_cancel(tour_id: str, body: ReasonIn, ctx: Dispatch) -> dict[str, object]:
+    with ctx.ws.change(ctx.actor, "cancel", "tour", tour_id, body.reason) as s:
+        cmd.cancel_tour(s, tour_id, body.reason)
+    return _tour_response(s, tour_id)
+
+
+@router.post("/tours/{tour_id}/resume")
+def tour_resume(tour_id: str, ctx: Dispatch) -> dict[str, object]:
+    with ctx.ws.change(ctx.actor, "resume", "tour", tour_id) as s:
+        cmd.resume_aborted(s, tour_id)
+    return _tour_response(s, tour_id)
+
+
+@router.post("/tours/{tour_id}/reoptimize")
+def tour_reoptimize(tour_id: str, ctx: Dispatch) -> dict[str, object]:
+    with ctx.ws.change(ctx.actor, "propose_reoptimize", "tour", tour_id) as s:
+        p = prop.propose_reoptimize(s, tour_id, ctx.actor)
+    return _ok(s, proposal=_proposal_view(p))
+
+
+@router.post("/tours/{tour_id}/replacement")
+def tour_replacement(tour_id: str, body: ReplacementIn, ctx: Dispatch) -> dict[str, object]:
+    with ctx.ws.change(ctx.actor, "propose_replacement", "tour", tour_id) as s:
+        p = prop.propose_replacement(s, tour_id, ctx.actor, body.vehicle_id, body.driver_id)
+    return _ok(s, proposal=_proposal_view(p))
+
+
+@router.post("/dispatch/auto-plan")
+def auto_plan(body: AutoPlanIn, ctx: Dispatch) -> dict[str, object]:
+    with ctx.ws.change(ctx.actor, "propose_auto_plan", "dispatch", body.depot_id) as s:
+        p = prop.propose_auto_plan(s, body.day, body.depot_id, body.order_ids, ctx.actor)
+    return _ok(s, proposal=_proposal_view(p))
+
+
+@router.post("/proposals/{proposal_id}/accept")
+def proposal_accept(proposal_id: str, ctx: Dispatch) -> dict[str, object]:
+    with ctx.ws.change(ctx.actor, "accept", "proposal", proposal_id) as s:
+        p = prop.accept(s, proposal_id, ctx.actor)
+    return _ok(s, proposal=_proposal_view(p))
+
+
+@router.post("/proposals/{proposal_id}/reject")
+def proposal_reject(proposal_id: str, ctx: Dispatch) -> dict[str, object]:
+    with ctx.ws.change(ctx.actor, "reject", "proposal", proposal_id) as s:
+        p = prop.reject(s, proposal_id, ctx.actor)
+    return _ok(s, proposal=_proposal_view(p))
+
+
+# =========================================================================== Ereignisse
+
+
+@router.post("/incidents/{incident_id}")
+def incident_update(incident_id: str, body: IncidentActionIn, ctx: Incidents) -> dict[str, object]:
+    with ctx.ws.change(ctx.actor, f"incident_{body.action}", "incident", incident_id) as s:
+        ds = s.dataset
+        lives = today_lives(s)
+        statuses = effective_order_statuses(ds, lives)
+        alerts = detect(ds, lives, statuses, s.now, s.config)
+        inc = ops.incident_action(s, incident_id, body, alerts, ctx.actor)
+    return _ok(s, incident=inc.model_dump(mode="json"))
+
+
+# =========================================================================== Simulation
+
+
+def _sim_clock(ctx: Ctx) -> SimClock:
+    if not isinstance(ctx.ws.clock, SimClock):
+        raise HTTPException(
+            status_code=409, detail="Die Simulationssteuerung gibt es nur in der Demo"
+        )
+    return ctx.ws.clock
+
+
+@router.post("/sim")
+def sim(body: SimControlIn, ctx: Simulation) -> dict[str, object]:
+    clock = _sim_clock(ctx)
+    if body.action == "reset":
+        sid = ctx.principal.sid or ""
+        ws = ctx.runtime.demo.reset(sid)
+        return {"meta": _meta(ws.snapshot()), "reset": True}
+    with ctx.ws.lock:
+        ops.sim_control(clock, body.action, body.speed, body.time)
+    return {"meta": _meta(ctx.read())}
+
+
+@router.post("/demo/reset")
+def demo_reset(ctx: AnyUser) -> dict[str, object]:
+    if ctx.principal.workspace != "demo":
+        raise HTTPException(status_code=409, detail="Nur in der Demo verfügbar")
+    ws = ctx.runtime.demo.reset(ctx.principal.sid or "")
+    return {"meta": _meta(ws.snapshot()), "reset": True}
+
+
+@router.post("/sim/tours/{tour_id}/scenario")
+def sim_scenario(tour_id: str, body: ScenarioIn, ctx: Simulation) -> dict[str, object]:
+    _sim_clock(ctx)
+    with ctx.ws.change(ctx.actor, "scenario", "tour", tour_id) as s:
+        ops.inject_scenario(s, tour_id, body)
+    return _tour_response(s, tour_id)
+
+
+# =========================================================================== Fahrer-App
+
+
+def _driver_id(ctx: Ctx, requested: str | None) -> str | None:
+    if ctx.principal.role == Role.DRIVER:
+        if not ctx.principal.driver_id:
+            raise HTTPException(status_code=403, detail="Kein Fahrer zugeordnet")
+        return ctx.principal.driver_id
+    return requested
+
+
+@router.get("/driver/tours")
+def driver_tours(ctx: DriverApp, driver_id: str | None = None) -> dict[str, object]:
+    with _lock(ctx):
+        s = ctx.read()
+        did = _driver_id(ctx, driver_id)
+        if did is None:
+            raise HTTPException(status_code=422, detail="Fahrer auswählen")
+        driver = s.dataset.drivers.get(did)
+        if driver is None:
+            raise HTTPException(status_code=404, detail="Fahrer nicht gefunden")
+        items = [
+            ops.driver_view(s, t, evaluate_tour(t, s.now, s.config))
+            for t in ops.driver_tours(s, did)
+        ]
+        return {
+            "meta": _meta(s),
+            "driver": {"id": driver.id, "name": driver.name, "depot_id": driver.depot_id},
+            "tours": items,
+        }
+
+
+def _driver_response(s: Snapshot, tour_id: str) -> dict[str, object]:
+    tour = s.dataset.tours[tour_id]
+    return _ok(s, tour=ops.driver_view(s, tour, evaluate_tour(tour, s.now, s.config)))
+
+
+@router.post("/driver/tours/{tour_id}/start")
+def driver_start(tour_id: str, ctx: DriverApp, driver_id: str | None = None) -> dict[str, object]:
+    did = _driver_id(ctx, driver_id)
+    with ctx.ws.change(ctx.actor, "driver_start", "tour", tour_id) as s:
+        ops.driver_start(s, tour_id, did)
+    return _driver_response(s, tour_id)
+
+
+@router.post("/driver/tours/{tour_id}/stops/{stop_id}/arrive")
+def driver_arrive(
+    tour_id: str, stop_id: str, ctx: DriverApp, driver_id: str | None = None
+) -> dict[str, object]:
+    did = _driver_id(ctx, driver_id)
+    with ctx.ws.change(ctx.actor, "driver_arrive", "tour", tour_id, stop_id) as s:
+        ops.driver_arrive(s, tour_id, stop_id, did)
+    return _driver_response(s, tour_id)
+
+
+@router.post("/driver/tours/{tour_id}/stops/{stop_id}/complete")
+def driver_complete(
+    tour_id: str, stop_id: str, body: StopCompleteIn, ctx: DriverApp, driver_id: str | None = None
+) -> dict[str, object]:
+    did = _driver_id(ctx, driver_id)
+    with ctx.ws.change(ctx.actor, "driver_complete", "tour", tour_id, stop_id) as s:
+        ops.driver_complete(s, tour_id, stop_id, did, body.pod_name, body.note)
+    return _driver_response(s, tour_id)
+
+
+@router.post("/driver/tours/{tour_id}/stops/{stop_id}/fail")
+def driver_fail(
+    tour_id: str, stop_id: str, body: StopFailIn, ctx: DriverApp, driver_id: str | None = None
+) -> dict[str, object]:
+    did = _driver_id(ctx, driver_id)
+    with ctx.ws.change(ctx.actor, "driver_fail", "tour", tour_id, f"{stop_id}: {body.reason}") as s:
+        ops.driver_fail(s, tour_id, stop_id, did, body.reason)
+    return _driver_response(s, tour_id)
+
+
+@router.post("/driver/tours/{tour_id}/position")
+def driver_position(
+    tour_id: str, body: PositionIn, ctx: DriverApp, driver_id: str | None = None
+) -> dict[str, object]:
+    did = _driver_id(ctx, driver_id)
+    with ctx.ws.change(ctx.actor, "position", "tour", tour_id, audit=False) as s:
+        stored = ops.driver_position(s, tour_id, did, body.lat, body.lng, body.source)
+    return {"ok": True, "stored": stored, "at": s.now.isoformat()}
+
+
+@router.post("/driver/tours/{tour_id}/activity")
+def driver_activity(
+    tour_id: str, body: ActivityIn, ctx: DriverApp, driver_id: str | None = None
+) -> dict[str, object]:
+    did = _driver_id(ctx, driver_id)
+    with ctx.ws.change(ctx.actor, "driver_activity", "tour", tour_id, body.activity) as s:
+        ops.driver_activity(s, tour_id, did, body.activity)
+    return _driver_response(s, tour_id)
+
+
+@router.post("/driver/tours/{tour_id}/incident", status_code=201)
+def driver_incident(
+    tour_id: str, body: DriverIncidentIn, ctx: DriverApp, driver_id: str | None = None
+) -> dict[str, object]:
+    did = _driver_id(ctx, driver_id)
+    with ctx.ws.change(ctx.actor, "driver_report", "tour", tour_id, body.kind) as s:
+        inc = ops.driver_incident(s, tour_id, did, body, ctx.actor)
+    return _ok(s, incident=inc.model_dump(mode="json"))
+
+
+# =========================================================================== Verwaltung
+
+
+@router.put("/settings")
+def settings_update(body: SettingsIn, ctx: Settings) -> dict[str, object]:
+    detail = ", ".join(sorted(body.values))
+    with ctx.ws.change(ctx.actor, "update", "settings", None, detail):
+        try:
+            ctx.ws.update_config(body.values)
+        except (ValueError, TypeError) as exc:
+            raise TmsError(str(exc), 422) from exc
+    return {"meta": _meta(ctx.read()), "settings": config_to_dict(ctx.ws.config)}
+
+
+@router.post("/users", status_code=201)
+def user_create(body: UserIn, ctx: Users) -> dict[str, object]:
+    with ctx.ws.change(ctx.actor, "create", "user") as s:
+        u = ops.create_user(s, body)
+    return _ok(s, user=ops.user_view(u))
+
+
+@router.patch("/users/{user_id}")
+def user_update(user_id: str, body: UserPatch, ctx: Users) -> dict[str, object]:
+    with ctx.ws.change(ctx.actor, "update", "user", user_id) as s:
+        u = ops.update_user(s, user_id, body, ctx.principal.user_id)
+    return _ok(s, user=ops.user_view(u))

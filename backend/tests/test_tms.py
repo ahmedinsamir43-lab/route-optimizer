@@ -37,12 +37,13 @@ def dataset(runtime: Runtime):  # noqa: ANN201
 
 
 def test_dataset_size(dataset) -> None:  # noqa: ANN001
-    assert len(dataset.vehicles) == 40
-    assert len(dataset.drivers) == 40
-    assert len(dataset.orders) == 100
-    assert 20 <= len(dataset.tours) <= 35
+    assert len(dataset.depots) == 2
+    assert len(dataset.vehicles) == 12
+    assert len(dataset.drivers) == 10
+    assert len(dataset.orders) == 39
+    assert len(dataset.tours) == 7
     assert dataset.source == "demo"
-    assert len(dataset.history_tours) > 300
+    assert len(dataset.history_tours) > 100
 
 
 def test_referential_integrity(dataset) -> None:  # noqa: ANN001
@@ -170,7 +171,7 @@ def test_kpis_are_consistent_with_data(runtime) -> None:  # noqa: ANN001
     snap = runtime.snapshot()
     snap.clock.set_time(local_dt(DAY, "11:00"))
     snap = runtime.snapshot()
-    lives = today_lives(snap)
+    lives = {k: v for k, v in today_lives(snap).items() if v.tour.status != "draft"}
     stats = daily_stats(snap)
     kpis = {k["id"]: k for k in compute_kpis(snap, lives, stats)}
     active = [lv for lv in lives.values() if lv.phase in ("in_progress", "aborted")]
@@ -233,7 +234,20 @@ def api(runtime: Runtime, monkeypatch):  # noqa: ANN001, ANN201
     import main
 
     with TestClient(main.app) as client:
+        token = client.post("/api/tms/auth/demo", json={"role": "admin"}).json()["token"]
+        client.headers["Authorization"] = f"Bearer {token}"
         yield client
+    set_runtime(None)
+
+
+def test_api_requires_login(runtime: Runtime) -> None:
+    set_runtime(runtime)
+    import main
+
+    client = TestClient(main.app)
+    assert client.get("/api/tms/overview").status_code == 401
+    bad = {"Authorization": "Bearer abc.def"}
+    assert client.get("/api/tms/overview", headers=bad).status_code == 401
     set_runtime(None)
 
 
@@ -242,7 +256,7 @@ def test_api_overview(api) -> None:  # noqa: ANN001
     assert r.status_code == 200
     body = r.json()
     assert body["meta"]["source"] == "demo" and body["meta"]["simulated"] is True
-    assert len(body["vehicles"]) == 40 and len(body["drivers"]) == 40
+    assert len(body["vehicles"]) == 12 and len(body["drivers"]) == 10
     assert {k["id"] for k in body["kpis"]} >= {"on_time_delivery", "critical_tours"}
     tour_id = body["tours"][0]["id"]
     detail = api.get(f"/api/tms/tours/{tour_id}")
@@ -255,7 +269,8 @@ def test_api_finance_and_lists(api) -> None:  # noqa: ANN001
     assert api.get("/api/tms/finance?period=month").status_code == 200
     r = api.get("/api/tms/finance?period=custom&from=2026-12-03&to=2026-12-01")
     assert r.status_code == 422
-    assert len(api.get("/api/tms/orders").json()["orders"]) == 100
-    assert api.get("/api/tms/customers").status_code == 200
-    assert api.get("/api/tms/vehicles").status_code == 200
-    assert api.get("/api/tms/drivers").status_code == 200
+    assert len(api.get("/api/tms/orders").json()["orders"]) >= 39
+    for path in ("customers", "vehicles", "drivers", "depots", "incidents", "proposals"):
+        assert api.get(f"/api/tms/{path}").status_code == 200, path
+    analytics = api.get("/api/tms/analytics?period=month").json()
+    assert analytics["by_depot"] and analytics["by_customer"] and analytics["series"]

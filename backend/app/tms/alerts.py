@@ -10,7 +10,7 @@ from __future__ import annotations
 from datetime import datetime
 
 from .config import TmsConfig
-from .demo import Dataset
+from .dataset import Dataset
 from .domain import OrderStatus, Priority, Severity
 from .live import TourLive
 
@@ -44,7 +44,7 @@ def _event(
         "driver_id": tour.driver_id if tour else None,
         "order_id": order_id,
         "recommendations": recommendations or [],
-        "simulated": True,
+        "simulated": bool(tour.simulated) if tour else False,
     }
 
 
@@ -57,13 +57,34 @@ def detect(
 ) -> list[dict[str, object]]:
     events: list[dict[str, object]] = []
     for live in lives.values():
-        if live.phase not in ("in_progress", "aborted"):
-            continue
         t = live.tour
         driver = ds.drivers.get(t.driver_id or "")
         vehicle = ds.vehicles.get(t.vehicle_id or "")
         who = f"{t.number} ({vehicle.plate if vehicle else '–'}, {driver.name if driver else '–'})"
+        if live.phase == "planned" and "not_started" in live.events:
+            late = round((now - t.planned_start).total_seconds() / 60)
+            events.append(
+                _event(
+                    "not_started",
+                    Severity.WARNING,
+                    "Tour nicht gestartet",
+                    f"{who}: geplanter Start vor {late} min, keine Rückmeldung der Fahrer-App.",
+                    now,
+                    live,
+                    [
+                        _rec(
+                            "contact_driver",
+                            "Fahrer kontaktieren",
+                            "Start in der Fahrer-App melden",
+                        )
+                    ],
+                )
+            )
+        if live.phase not in ("in_progress", "aborted"):
+            continue
         open_deliveries = [s for s in live.stops if s.kind == "delivery" and s.state != "done"]
+        if live.phase == "aborted" and not open_deliveries:
+            continue  # Restaufträge bereits übergeben (Ersatztour)
 
         if "breakdown" in live.events:
             events.append(
@@ -76,14 +97,9 @@ def detect(
                     live,
                     [
                         _rec(
-                            "check_vehicle",
-                            "Ersatzfahrzeug prüfen",
-                            "Verfügbare Fahrzeuge desselben Depots mit ausreichender Kapazität",
-                        ),
-                        _rec(
-                            "reoptimize",
-                            "Offene Stopps neu disponieren",
-                            "Abgeschlossene Stopps bleiben unverändert",
+                            "replacement",
+                            "Ersatzfahrzeug disponieren",
+                            "Freie Fahrzeuge mit ausreichender Kapazität, Übernahme vor Ort",
                         ),
                         _rec(
                             "notify_customer", "Kunden informieren", "Betroffene Lieferzeitfenster"
@@ -234,7 +250,9 @@ def detect(
             )
         )
     for vehicle in ds.vehicles.values():
-        if vehicle.maintenance_status.startswith("Wartung fällig"):
+        if vehicle.active and vehicle.maintenance_status.startswith(
+            ("Wartung fällig", "Wartung überfällig")
+        ):
             events.append(
                 {
                     **_event(

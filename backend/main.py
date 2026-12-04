@@ -23,7 +23,7 @@ from app.google_routes import GoogleApiError, RoutesClient
 from app.models import OptimizeRequest, OptimizeResponse
 from app.security import guard, guard_auth_check, guard_autocomplete, password_required
 from app.service import OptimizationError, optimize
-from app.tms.api import router as tms_router
+from app.tms.api import install as install_tms
 from app.tms.runtime import get_runtime
 from app.usage import AUTOCOMPLETE, UsageGuard, get_store
 
@@ -46,13 +46,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 
 app = FastAPI(title="Routenoptimierung und Transportmanagement", version="2.0.0", lifespan=lifespan)
-app.include_router(tms_router)
+install_tms(app)
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=os.getenv("CORS_ORIGINS", "http://localhost:3000").split(","),
-    allow_methods=["GET", "POST"],
-    allow_headers=["Content-Type", "X-App-Password"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+    allow_headers=["Content-Type", "X-App-Password", "Authorization"],
 )
 
 
