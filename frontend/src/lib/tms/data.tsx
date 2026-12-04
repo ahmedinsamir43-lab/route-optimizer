@@ -4,6 +4,7 @@ import { createContext, useCallback, useContext, useEffect, useRef, useState } f
 
 import { fetchHealth, type Health } from "@/lib/api";
 import { fetchOverview } from "./api";
+import { useSession } from "./session";
 import type { Overview } from "./types";
 
 const OVERVIEW_INTERVAL_MS = 15_000;
@@ -34,8 +35,12 @@ export function TmsDataProvider({ children }: { children: React.ReactNode }) {
   const [healthError, setHealthError] = useState<string | null>(null);
   const [tick, setTick] = useState(0);
   const inFlight = useRef(false);
+  const { session } = useSession();
+  const token = session?.token;
+  const canRead = session?.principal.permissions.includes("read") ?? false;
 
   useEffect(() => {
+    if (!token || !canRead) return;
     let cancelled = false;
     const load = () => {
       if (inFlight.current) return;
@@ -60,7 +65,7 @@ export function TmsDataProvider({ children }: { children: React.ReactNode }) {
       cancelled = true;
       window.clearInterval(id);
     };
-  }, [tick]);
+  }, [tick, token, canRead]);
 
   useEffect(() => {
     let cancelled = false;

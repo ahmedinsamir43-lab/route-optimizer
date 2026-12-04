@@ -1,0 +1,816 @@
+"use client";
+
+import {
+  AlertTriangle,
+  ArrowLeft,
+  Coffee,
+  Loader2,
+  LocateFixed,
+  LogOut,
+  MapPin,
+  Navigation,
+  PackageCheck,
+  PackageX,
+  Phone,
+  Play,
+  Satellite,
+  Timer,
+  Truck,
+} from "lucide-react";
+import Link from "next/link";
+import { useEffect, useMemo, useRef, useState } from "react";
+
+import { ThemeToggle } from "@/components/ThemeToggle";
+import { Button, Field, Input, Select, Textarea } from "@/components/ui/Form";
+import { Dialog } from "@/components/ui/Overlay";
+import { Pill, SimulatedBadge } from "@/components/ui/Pill";
+import { EmptyState, ErrorState, Skeleton } from "@/components/ui/States";
+import { statusLabel } from "@/i18n";
+import { api, enc } from "@/lib/tms/api";
+import { fmt } from "@/lib/tms/format";
+import { useAction, useResource } from "@/lib/tms/hooks";
+import { ACTIVITY, STOP_STATUS, joinAddress } from "@/lib/tms/labels";
+import { useSession } from "@/lib/tms/session";
+import type { DriverRow, DriverStop, DriverTour, Meta } from "@/lib/tms/types";
+
+const INCIDENT_KINDS = [
+  { value: "delay", label: "Verzögerung (Stau, Wartezeit)" },
+  { value: "access", label: "Kein Zugang / Empfänger nicht erreichbar" },
+  { value: "damage", label: "Ware beschädigt" },
+  { value: "breakdown", label: "Fahrzeugpanne (Tour wird abgebrochen)" },
+  { value: "accident", label: "Unfall" },
+  { value: "other", label: "Sonstiges" },
+];
+
+const POSITION_INTERVAL_MS = 30_000;
+
+function haversine(a: [number, number], b: [number, number]) {
+  const R = 6371;
+  const dLat = ((b[0] - a[0]) * Math.PI) / 180;
+  const dLng = ((b[1] - a[1]) * Math.PI) / 180;
+  const s =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos((a[0] * Math.PI) / 180) * Math.cos((b[0] * Math.PI) / 180) * Math.sin(dLng / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(s));
+}
+
+/** Standortübertragung: echtes GPS des Geräts oder Simulator (Demo). */
+function useTracking(tour: DriverTour | null, query: string, onSent: (msg: string) => void) {
+  const [mode, setMode] = useState<"off" | "device" | "simulator">("off");
+  const [last, setLast] = useState<string | null>(null);
+  const simPos = useRef<[number, number] | null>(null);
+  const lastSent = useRef(0);
+  const tourId = tour?.id;
+  const nextStop = tour?.stops.find((s) => s.exec_status === "open" || s.exec_status === "arrived");
+  const lastDone = tour
+    ? [...tour.stops].reverse().find((s) => s.exec_status === "done" || s.exec_status === "failed")
+    : undefined;
+  const target = nextStop ? ([nextStop.lat, nextStop.lng] as [number, number]) : null;
+  const origin = lastDone ?? tour?.stops[0];
+  const originPos = origin ? ([origin.lat, origin.lng] as [number, number]) : null;
+
+  useEffect(() => {
+    if (mode === "off" || !tourId) return;
+    const send = async (
+      lat: number,
+      lng: number,
+      source: "driver_app" | "simulator",
+      accuracy?: number,
+    ) => {
+      try {
+        const r = await api<{ stored: boolean; at: string }>(
+          "POST",
+          `driver/tours/${tourId}/position${query}`,
+          {
+            lat: Number(lat.toFixed(5)),
+            lng: Number(lng.toFixed(5)),
+            source,
+            accuracy_m: accuracy ?? null,
+          },
+        );
+        setLast(r.at);
+      } catch (e) {
+        onSent(e instanceof Error ? e.message : String(e));
+        setMode("off");
+      }
+    };
+    if (mode === "device") {
+      if (!("geolocation" in navigator)) return;
+      const id = navigator.geolocation.watchPosition(
+        (p) => {
+          const now = Date.now();
+          if (now - lastSent.current < POSITION_INTERVAL_MS) return;
+          lastSent.current = now;
+          void send(p.coords.latitude, p.coords.longitude, "driver_app", p.coords.accuracy);
+        },
+        (err) => {
+          onSent(`Standort nicht verfügbar: ${err.message}`);
+          setMode("off");
+        },
+        { enableHighAccuracy: true, maximumAge: 15_000, timeout: 30_000 },
+      );
+      return () => navigator.geolocation.clearWatch(id);
+    }
+    // Simulator: bewegt sich schrittweise auf den nächsten offenen Stopp zu
+    const tick = () => {
+      if (!target) return;
+      const cur = simPos.current ?? originPos ?? target;
+      const dist = haversine(cur, target);
+      const f = dist < 0.3 ? 1 : Math.min(1, 1.5 / dist); // ~1,5 km je Schritt
+      const next: [number, number] = [
+        cur[0] + (target[0] - cur[0]) * f,
+        cur[1] + (target[1] - cur[1]) * f,
+      ];
+      simPos.current = next;
+      void send(next[0], next[1], "simulator");
+    };
+    tick();
+    const id = window.setInterval(tick, 10_000);
+    return () => window.clearInterval(id);
+    // Ziel/Ursprung über Stopp-Koordinaten; Neustart nur bei Moduswechsel oder neuem Ziel
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mode, tourId, target?.[0], target?.[1], query]);
+
+  return { mode, setMode, last };
+}
+
+function StopCard({
+  stop,
+  current,
+  canAct,
+  busy,
+  onArrive,
+  onComplete,
+  onFail,
+  onDepart,
+}: {
+  stop: DriverStop;
+  current: boolean;
+  canAct: boolean;
+  busy: string | null;
+  onArrive: () => void;
+  onComplete: () => void;
+  onFail: () => void;
+  /** Nicht-Zustellstopps (Depot, Umladen) ohne Dialog abschließen. */
+  onDepart: () => void;
+}) {
+  const st = STOP_STATUS[stop.exec_status] ?? STOP_STATUS.open;
+  const isDelivery = stop.kind === "delivery";
+  const late =
+    stop.window_end && stop.eta && stop.eta > stop.window_end && stop.exec_status === "open";
+  return (
+    <li
+      className={`rounded-2xl border p-4 ${current ? "border-accent bg-accent-soft/30" : "border-line bg-surface"}`}
+    >
+      <div className="flex items-start gap-3">
+        <div className="min-w-0 flex-1">
+          <p className="flex flex-wrap items-center gap-2 text-sm font-semibold text-fg">
+            {isDelivery
+              ? (stop.customer ?? stop.name)
+              : stop.kind === "transfer"
+                ? `Umladen: ${stop.name}`
+                : stop.name}
+            {isDelivery && (
+              <Pill tone={late ? "bad" : st.tone}>{late ? "verspätet" : st.label}</Pill>
+            )}
+          </p>
+          <p className="mt-0.5 text-xs text-fg-muted">{joinAddress(stop.address, stop.city)}</p>
+          <p className="mt-1 text-xs text-fg-subtle tabular-nums">
+            Plan {fmt.clock(stop.planned_arrival)}
+            {stop.eta && stop.exec_status === "open" && <> · ETA {fmt.clock(stop.eta)}</>}
+            {stop.window_start && stop.window_end && (
+              <>
+                {" "}
+                · Fenster {fmt.clock(stop.window_start)}–{fmt.clock(stop.window_end)}
+              </>
+            )}
+            {stop.actual_arrival && <> · an {fmt.clock(stop.actual_arrival)}</>}
+            {stop.actual_departure && <> · ab {fmt.clock(stop.actual_departure)}</>}
+          </p>
+          {isDelivery && (
+            <p className="mt-1 text-xs text-fg-muted">
+              {stop.order_number} · {stop.pallets} Pal. · {fmt.int(stop.weight_kg ?? 0)} kg
+              {stop.reference && ` · Ref. ${stop.reference}`}
+            </p>
+          )}
+          {stop.requirements.length > 0 && (
+            <p className="mt-1 text-xs text-warn-text">{stop.requirements.join(" · ")}</p>
+          )}
+          {stop.notes && <p className="mt-1 text-xs text-fg-muted">Hinweis: {stop.notes}</p>}
+          {stop.pod_name && (
+            <p className="mt-1 text-xs text-good-text">Empfangen von {stop.pod_name}</p>
+          )}
+          {stop.exec_note && <p className="mt-1 text-xs text-fg-subtle">{stop.exec_note}</p>}
+        </div>
+        <a
+          href={`https://www.openstreetmap.org/directions?to=${stop.lat}%2C${stop.lng}#map=15/${stop.lat}/${stop.lng}`}
+          target="_blank"
+          rel="noopener noreferrer"
+          aria-label="Ziel in Karte öffnen"
+          className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-line text-fg-muted hover:bg-surface-2"
+        >
+          <Navigation className="h-4 w-4" aria-hidden />
+        </a>
+      </div>
+      {current && isDelivery && canAct && (
+        <div className="mt-3 grid grid-cols-2 gap-2">
+          {stop.exec_status === "open" ? (
+            <Button
+              variant="primary"
+              icon={MapPin}
+              className="col-span-2 h-11"
+              busy={busy === "arrive"}
+              onClick={onArrive}
+            >
+              Angekommen
+            </Button>
+          ) : (
+            <>
+              <Button
+                variant="primary"
+                icon={PackageCheck}
+                className="h-11"
+                busy={busy === "complete"}
+                onClick={onComplete}
+              >
+                Zugestellt
+              </Button>
+              <Button icon={PackageX} className="h-11" busy={busy === "fail"} onClick={onFail}>
+                Nicht zugestellt
+              </Button>
+            </>
+          )}
+          {stop.contact && (
+            <a
+              href={`tel:${stop.contact}`}
+              className="col-span-2 inline-flex items-center justify-center gap-1.5 text-xs text-accent-text"
+            >
+              <Phone className="h-3.5 w-3.5" aria-hidden /> Empfänger anrufen
+            </a>
+          )}
+        </div>
+      )}
+      {current && !isDelivery && canAct && (
+        <div className="mt-3">
+          {stop.kind === "depot_start" ? (
+            <Button
+              variant="primary"
+              icon={Truck}
+              className="h-11 w-full"
+              busy={busy === "depart"}
+              onClick={onDepart}
+            >
+              Abfahrt vom Depot
+            </Button>
+          ) : stop.kind === "depot_end" ? (
+            <Button
+              variant="primary"
+              icon={PackageCheck}
+              className="h-11 w-full"
+              busy={busy === "depart"}
+              onClick={onDepart}
+            >
+              Am Depot angekommen – Tour abschließen
+            </Button>
+          ) : stop.exec_status === "open" ? (
+            <Button
+              variant="primary"
+              icon={MapPin}
+              className="h-11 w-full"
+              busy={busy === "arrive"}
+              onClick={onArrive}
+            >
+              Angekommen
+            </Button>
+          ) : (
+            <Button
+              variant="primary"
+              icon={PackageCheck}
+              className="h-11 w-full"
+              busy={busy === "depart"}
+              onClick={onDepart}
+            >
+              Umladung erledigt
+            </Button>
+          )}
+        </div>
+      )}
+    </li>
+  );
+}
+
+function TourView({
+  tour,
+  query,
+  meta,
+  onBack,
+  reload,
+}: {
+  tour: DriverTour;
+  query: string;
+  meta: Meta;
+  onBack: () => void;
+  reload: () => void;
+}) {
+  const { busy, run } = useAction();
+  const [dialog, setDialog] = useState<
+    null | { kind: "complete" | "fail"; stop: DriverStop } | { kind: "incident" }
+  >(null);
+  const [pod, setPod] = useState("");
+  const [text, setText] = useState("");
+  const [incidentKind, setIncidentKind] = useState("delay");
+  const [notice, setNotice] = useState<string | null>(null);
+  const tracking = useTracking(tour, query, setNotice);
+  const started = Boolean(tour.started_at) || tour.phase === "in_progress";
+  const finished = ["completed", "cancelled", "aborted"].includes(tour.status);
+  // Aktueller Stopp: erster noch nicht abgeschlossener Stopp (inkl. Depotabfahrt und Rückkehr)
+  const current = tour.stops.find((s) => s.exec_status === "open" || s.exec_status === "arrived");
+  const done = tour.stops.filter(
+    (s) => s.kind === "delivery" && ["done", "failed", "transferred"].includes(s.exec_status),
+  ).length;
+  const total = tour.stops.filter((s) => s.kind === "delivery").length;
+
+  const call = async (key: string, path: string, body: unknown = {}, msg?: string) => {
+    const r = await run(
+      key,
+      () => api("POST", `driver/tours/${tour.id}/${path}${query}`, body),
+      msg,
+    );
+    if (r) reload();
+    return r;
+  };
+
+  return (
+    <div className="flex flex-col gap-4">
+      <button
+        type="button"
+        onClick={onBack}
+        className="inline-flex items-center gap-1 self-start text-xs text-fg-muted hover:text-fg"
+      >
+        <ArrowLeft className="h-3.5 w-3.5" aria-hidden /> Alle Touren
+      </button>
+      <section className="rounded-2xl border border-line bg-surface p-4 shadow-card">
+        <div className="flex flex-wrap items-center gap-2">
+          <h2 className="text-lg font-semibold text-fg">{tour.number}</h2>
+          <Pill
+            tone={
+              finished
+                ? tour.status === "completed"
+                  ? "good"
+                  : "bad"
+                : started
+                  ? "accent"
+                  : "idle"
+            }
+          >
+            {statusLabel("tour", started && !finished ? "in_progress" : tour.status)}
+          </Pill>
+          {tour.simulated && <SimulatedBadge />}
+        </div>
+        <p className="mt-1 text-xs text-fg-muted">
+          <Truck className="mr-1 inline h-3.5 w-3.5" aria-hidden />
+          {tour.vehicle?.plate} ({tour.vehicle?.type}) · {tour.depot}
+        </p>
+        <div className="mt-3 grid grid-cols-3 gap-2 text-center text-xs">
+          <div className="rounded-xl bg-surface-2/70 py-2">
+            <p className="text-fg-subtle">Zustellungen</p>
+            <p className="text-base font-semibold text-fg">
+              {done}/{total}
+            </p>
+          </div>
+          <div className="rounded-xl bg-surface-2/70 py-2">
+            <p className="text-fg-subtle">Ende (ETA)</p>
+            <p className="text-base font-semibold text-fg tabular-nums">
+              {fmt.clock(tour.eta_end ?? tour.planned_end)}
+            </p>
+          </div>
+          <div className="rounded-xl bg-surface-2/70 py-2">
+            <p className="text-fg-subtle">Verzug</p>
+            <p
+              className={`text-base font-semibold tabular-nums ${tour.delay_minutes >= 15 ? "text-bad-text" : "text-fg"}`}
+            >
+              {Math.round(tour.delay_minutes)} min
+            </p>
+          </div>
+        </div>
+        {tour.notes && (
+          <p className="mt-3 text-xs text-fg-muted">Hinweis der Disposition: {tour.notes}</p>
+        )}
+
+        {!started && !finished && (
+          <Button
+            variant="primary"
+            icon={Play}
+            className="mt-4 h-12 w-full text-base"
+            busy={busy === "start"}
+            onClick={() => call("start", "start", {}, "Tour gestartet")}
+          >
+            Tour starten
+          </Button>
+        )}
+        {started && !finished && (
+          <>
+            <p className="mt-4 mb-1.5 text-xs font-medium text-fg-muted">Aktuelle Tätigkeit</p>
+            <div className="grid grid-cols-4 gap-1.5">
+              {(["driving", "break", "unloading", "waiting"] as const).map((a) => (
+                <button
+                  key={a}
+                  type="button"
+                  disabled={busy !== null}
+                  onClick={() => call(`act-${a}`, "activity", { activity: a })}
+                  className={`flex flex-col items-center gap-1 rounded-xl border py-2 text-[11px] font-medium ${tour.activity === a ? "border-accent bg-accent-soft text-accent-text" : "border-line text-fg-muted hover:bg-surface-2"}`}
+                >
+                  {a === "break" ? (
+                    <Coffee className="h-4 w-4" aria-hidden />
+                  ) : a === "driving" ? (
+                    <Truck className="h-4 w-4" aria-hidden />
+                  ) : a === "unloading" ? (
+                    <PackageCheck className="h-4 w-4" aria-hidden />
+                  ) : (
+                    <Timer className="h-4 w-4" aria-hidden />
+                  )}
+                  {ACTIVITY[a]}
+                </button>
+              ))}
+            </div>
+            <p className="mt-3 text-xs text-fg-muted">
+              Lenkzeit bis zur Pause ca.{" "}
+              <strong className="text-fg">{fmt.minutes(tour.remaining_drive_block_minutes)}</strong>
+              , Tageslenkzeit Rest ca. {fmt.minutes(tour.remaining_drive_day_minutes)}.
+            </p>
+            <p className="text-[10px] text-fg-subtle">
+              Schätzung – maßgeblich ist der Fahrtenschreiber (Tachograph).
+            </p>
+          </>
+        )}
+      </section>
+
+      {started && !finished && (
+        <section className="flex flex-col gap-2 rounded-2xl border border-line bg-surface p-4">
+          <p className="flex items-center gap-1.5 text-xs font-medium text-fg-muted">
+            <Satellite className="h-3.5 w-3.5" aria-hidden /> Standortübertragung
+          </p>
+          <div className="grid grid-cols-3 gap-1.5">
+            {(
+              [
+                ["off", "Aus"],
+                ["device", "Geräte-GPS"],
+                ...(meta.simulated ? [["simulator", "Simulator"]] : []),
+              ] as [typeof tracking.mode, string][]
+            ).map(([m, l]) => (
+              <button
+                key={m}
+                type="button"
+                onClick={() => {
+                  if (m === "device" && !("geolocation" in navigator)) {
+                    setNotice("Dieses Gerät stellt keine Standortbestimmung bereit");
+                    return;
+                  }
+                  setNotice(null);
+                  tracking.setMode(m);
+                }}
+                className={`rounded-xl border py-2 text-xs font-medium ${tracking.mode === m ? "border-accent bg-accent-soft text-accent-text" : "border-line text-fg-muted hover:bg-surface-2"}`}
+              >
+                {l}
+              </button>
+            ))}
+          </div>
+          <p className="text-[11px] text-fg-subtle">
+            {tracking.mode === "off"
+              ? "Es werden keine Standortdaten übertragen."
+              : tracking.mode === "device"
+                ? "Standort wird nur während der Tour höchstens alle 30 s übertragen."
+                : "Simulierte Positionen auf dem Weg zum nächsten Stopp (als simuliert gekennzeichnet)."}
+            {tracking.last && ` Zuletzt gesendet ${fmt.clock(tracking.last)}.`}
+          </p>
+          {tracking.mode !== "off" && (
+            <LocateFixed
+              className="h-4 w-4 animate-pulse text-good-text"
+              aria-label="Übertragung aktiv"
+            />
+          )}
+        </section>
+      )}
+
+      {notice && (
+        <p
+          role="alert"
+          className="rounded-xl border border-warn/40 bg-warn-soft px-3 py-2 text-xs text-warn-text"
+        >
+          {notice}
+        </p>
+      )}
+
+      <ol className="flex flex-col gap-2">
+        {tour.stops.map((s) => (
+          <StopCard
+            key={s.id || s.sequence}
+            stop={s}
+            current={current?.id === s.id}
+            canAct={started && !finished}
+            busy={busy}
+            onArrive={() => call("arrive", `stops/${enc(s.id)}/arrive`, {}, "Ankunft gemeldet")}
+            onComplete={() => {
+              setPod("");
+              setText("");
+              setDialog({ kind: "complete", stop: s });
+            }}
+            onFail={() => {
+              setText("");
+              setDialog({ kind: "fail", stop: s });
+            }}
+            onDepart={() =>
+              call(
+                "depart",
+                `stops/${enc(s.id)}/complete`,
+                {},
+                s.kind === "depot_start"
+                  ? "Abfahrt gemeldet"
+                  : s.kind === "depot_end"
+                    ? "Tour abgeschlossen"
+                    : "Erledigt gemeldet",
+              )
+            }
+          />
+        ))}
+      </ol>
+
+      {started && !finished && (
+        <Button
+          icon={AlertTriangle}
+          className="h-11"
+          onClick={() => {
+            setText("");
+            setDialog({ kind: "incident" });
+          }}
+        >
+          Problem melden
+        </Button>
+      )}
+
+      <Dialog
+        open={dialog !== null}
+        onClose={() => setDialog(null)}
+        title={
+          dialog?.kind === "complete"
+            ? "Zustellung bestätigen"
+            : dialog?.kind === "fail"
+              ? "Zustellung nicht möglich"
+              : "Problem an die Disposition melden"
+        }
+        footer={
+          <>
+            <Button onClick={() => setDialog(null)}>Abbrechen</Button>
+            <Button
+              variant={dialog?.kind === "complete" ? "primary" : "danger"}
+              busy={busy === "dialog"}
+              disabled={
+                (dialog?.kind === "fail" || dialog?.kind === "incident") && text.trim().length < 2
+              }
+              onClick={async () => {
+                if (!dialog) return;
+                let r;
+                if (dialog.kind === "complete")
+                  r = await call(
+                    "dialog",
+                    `stops/${enc(dialog.stop.id)}/complete`,
+                    { pod_name: pod || null, note: text || null },
+                    "Zustellung bestätigt",
+                  );
+                else if (dialog.kind === "fail")
+                  r = await call(
+                    "dialog",
+                    `stops/${enc(dialog.stop.id)}/fail`,
+                    { reason: text },
+                    "Als nicht zugestellt gemeldet",
+                  );
+                else
+                  r = await call(
+                    "dialog",
+                    "incident",
+                    { kind: incidentKind, message: text },
+                    "Meldung an die Disposition gesendet",
+                  );
+                if (r) setDialog(null);
+              }}
+            >
+              {dialog?.kind === "complete" ? "Bestätigen" : "Senden"}
+            </Button>
+          </>
+        }
+      >
+        <div className="flex flex-col gap-3">
+          {dialog?.kind === "complete" && (
+            <Field label="Empfangen von (Name)" hint="Zustellnachweis; optional">
+              {(id) => (
+                <Input
+                  id={id}
+                  value={pod}
+                  maxLength={80}
+                  onChange={(e) => setPod(e.target.value)}
+                />
+              )}
+            </Field>
+          )}
+          {dialog?.kind === "incident" && (
+            <Field label="Art">
+              {(id) => (
+                <Select
+                  id={id}
+                  value={incidentKind}
+                  onChange={(e) => setIncidentKind(e.target.value)}
+                  options={INCIDENT_KINDS}
+                />
+              )}
+            </Field>
+          )}
+          <Field
+            label={
+              dialog?.kind === "complete"
+                ? "Bemerkung (optional)"
+                : dialog?.kind === "fail"
+                  ? "Grund"
+                  : "Beschreibung"
+            }
+            required={dialog?.kind !== "complete"}
+          >
+            {(id) => (
+              <Textarea
+                id={id}
+                rows={3}
+                value={text}
+                maxLength={dialog?.kind === "incident" ? 500 : 300}
+                onChange={(e) => setText(e.target.value)}
+              />
+            )}
+          </Field>
+          {dialog?.kind === "incident" && incidentKind === "breakdown" && (
+            <p className="text-xs text-warn-text">
+              Die Tour wird abgebrochen; die Disposition plant ein Ersatzfahrzeug.
+            </p>
+          )}
+        </div>
+      </Dialog>
+    </div>
+  );
+}
+
+/** Fahrer-App: Touren des Fahrers, Stoppabwicklung, Tätigkeit, Standort, Meldungen. */
+export function DriverApp() {
+  const { principal, ready, error, retry, can, loginDemo, logout } = useSession();
+  const [driverId, setDriverId] = useState("");
+  const [tourId, setTourId] = useState<string | null>(null);
+  const isDriver = principal?.role === "driver";
+  const allowed = can("driver_app");
+  const drivers = useResource<{ drivers: DriverRow[] }>(allowed && !isDriver ? "drivers" : null);
+  const query = isDriver ? "" : driverId ? `?driver_id=${enc(driverId)}` : "";
+  const path = allowed && (isDriver || driverId) ? `driver/tours${query}` : null;
+  const res = useResource<{
+    meta: Meta;
+    driver: { id: string; name: string };
+    tours: DriverTour[];
+  }>(path, 20_000);
+  const tours = useMemo(() => res.data?.tours ?? [], [res.data]);
+  const tour = tours.find((t) => t.id === tourId) ?? null;
+
+  return (
+    <div className="mx-auto flex min-h-dvh w-full max-w-md flex-col gap-4 px-4 py-4">
+      <header className="flex items-center gap-2">
+        <div className="min-w-0 flex-1">
+          <p className="text-[11px] text-fg-subtle">Fahrer-App</p>
+          <h1 className="truncate text-base font-semibold text-fg">
+            {res.data?.driver.name ?? principal?.name ?? "…"}
+          </h1>
+        </div>
+        {res.data?.meta.simulated && <SimulatedBadge />}
+        <ThemeToggle />
+        {principal && !isDriver && (
+          <Link href="/" className="rounded-lg px-2 py-1 text-xs text-accent-text hover:underline">
+            Disposition
+          </Link>
+        )}
+        {principal && (
+          <button
+            type="button"
+            onClick={logout}
+            aria-label="Abmelden"
+            className="rounded-lg p-2 text-fg-subtle hover:bg-surface-2"
+          >
+            <LogOut className="h-4 w-4" aria-hidden />
+          </button>
+        )}
+      </header>
+
+      {!ready ? (
+        <p className="flex items-center gap-2 text-sm text-fg-subtle">
+          <Loader2 className="h-4 w-4 animate-spin" aria-hidden /> Sitzung wird geöffnet …
+        </p>
+      ) : error && !principal ? (
+        <ErrorState message={error} onRetry={retry} />
+      ) : !principal ? (
+        <p className="text-sm text-fg-muted">
+          Bitte{" "}
+          <Link href="/anmelden" className="text-accent-text underline">
+            anmelden
+          </Link>
+          .
+        </p>
+      ) : !allowed ? (
+        <EmptyState
+          title="Kein Zugriff auf die Fahrer-App"
+          hint="Diese Rolle darf die Fahrer-App nicht nutzen."
+        />
+      ) : (
+        <>
+          {!isDriver && (
+            <section className="flex flex-col gap-2 rounded-2xl border border-dashed border-line-strong p-3">
+              <p className="text-xs text-fg-muted">
+                Vorschau als Disposition: Fahrer wählen. Aktionen werden im Namen der Disposition
+                protokolliert.
+              </p>
+              <Select
+                aria-label="Fahrer"
+                value={driverId}
+                placeholder="Fahrer wählen …"
+                onChange={(e) => {
+                  setDriverId(e.target.value);
+                  setTourId(null);
+                }}
+                options={(drivers.data?.drivers ?? [])
+                  .filter((d) => d.active)
+                  .map((d) => ({
+                    value: d.id,
+                    label: `${d.name}${d.tour_number ? ` · ${d.tour_number}` : ""}`,
+                  }))}
+              />
+              {principal.workspace === "demo" && driverId && (
+                <Button size="sm" onClick={() => void loginDemo("driver", driverId)}>
+                  Als dieser Fahrer anmelden (Demo)
+                </Button>
+              )}
+            </section>
+          )}
+          {!path ? null : res.error ? (
+            <ErrorState message={res.error} onRetry={res.reload} />
+          ) : !res.data ? (
+            <div className="flex flex-col gap-2">
+              <Skeleton className="h-24" />
+              <Skeleton className="h-24" />
+            </div>
+          ) : tour ? (
+            <TourView
+              tour={tour}
+              query={query}
+              meta={res.data.meta}
+              onBack={() => setTourId(null)}
+              reload={res.reload}
+            />
+          ) : tours.length === 0 ? (
+            <EmptyState
+              title="Keine Touren"
+              hint="Freigegebene Touren der nächsten Tage erscheinen hier."
+            />
+          ) : (
+            <ul className="flex flex-col gap-2">
+              {tours.map((t) => (
+                <li key={t.id}>
+                  <button
+                    type="button"
+                    onClick={() => setTourId(t.id)}
+                    className="flex w-full flex-col gap-1 rounded-2xl border border-line bg-surface p-4 text-left shadow-card hover:bg-surface-2"
+                  >
+                    <span className="flex items-center gap-2">
+                      <span className="text-sm font-semibold text-fg">{t.number}</span>
+                      <Pill
+                        tone={
+                          t.status === "completed"
+                            ? "good"
+                            : t.status === "aborted"
+                              ? "bad"
+                              : t.phase === "in_progress"
+                                ? "accent"
+                                : "idle"
+                        }
+                      >
+                        {statusLabel("tour", t.phase === "in_progress" ? "in_progress" : t.status)}
+                      </Pill>
+                    </span>
+                    <span className="text-xs text-fg-muted tabular-nums">
+                      {fmt.dateTime(t.planned_start)}–{fmt.clock(t.planned_end)} ·{" "}
+                      {t.stops.filter((s) => s.kind === "delivery").length} Stopps ·{" "}
+                      {t.vehicle?.plate}
+                    </span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </>
+      )}
+      <p className="mt-auto pt-6 text-center text-[10px] text-fg-subtle">
+        Standortdaten dienen ausschließlich der Disposition laufender Touren und sind kein Nachweis
+        von Lenk- und Ruhezeiten.
+      </p>
+    </div>
+  );
+}

@@ -1,6 +1,6 @@
 # Architektur – Routenoptimierung und Transportmanagement (TMS)
 
-Stand: Phase 1 (Dezember 2026). Dieses Dokument beschreibt die Zielarchitektur, den bereits umgesetzten Teil sowie die fachlichen Definitionen, auf denen Kennzahlen und Ereignisse beruhen. Aussagen, die vor einer wissenschaftlichen Verwendung durch Fachliteratur zu belegen sind, tragen den Vermerk **[Quelle erforderlich]**.
+Stand: Phasen 1–6 ohne API-Kostenmanagement (Dezember 2026). Dieses Dokument beschreibt die Zielarchitektur, den bereits umgesetzten Teil sowie die fachlichen Definitionen, auf denen Kennzahlen und Ereignisse beruhen. Aussagen, die vor einer wissenschaftlichen Verwendung durch Fachliteratur zu belegen sind, tragen den Vermerk **[Quelle erforderlich]**.
 
 ---
 
@@ -8,9 +8,9 @@ Stand: Phase 1 (Dezember 2026). Dieses Dokument beschreibt die Zielarchitektur, 
 
 1. **Erweiterung statt Neubau.** Der bestehende Routenoptimierer (OR-Tools, Zeitfenster, Lenk- und Ruhezeiten, Kostenmodell, Google-Routes-Anbindung) bleibt unverändert und ist der einzige Ort der Reihenfolgeoptimierung. Das TMS ruft dieselben Funktionen auf (`solve_open_tsp`, `arc_cost_matrix`, `simulate`, `summarize_schedule`) und enthält keine zweite Berechnungslogik.
 2. **Kennzahlen werden berechnet, nicht hinterlegt.** Jede Kennzahl im Dashboard lässt sich auf Touren, Aufträge und Konfigurationswerte zurückführen (Abschnitt 6). Es gibt keine fest codierten Anzeigewerte.
-3. **Demo- und Produktivdaten sind technisch getrennt.** Demodaten entstehen deterministisch im Speicher (`Dataset.source = "demo"`), werden nie persistiert und tragen in jeder API-Antwort `meta.source` und `meta.simulated`. Die Oberfläche kennzeichnet sie durchgängig (Badge „DEMO“, Kartenhinweis „Simulierte Positionen“).
+3. **Demo- und Produktivdaten sind technisch getrennt.** Demodaten entstehen deterministisch im Speicher (`Dataset.source = "demo"`), liegen je Browsersitzung in einer eigenen Sandbox, werden nie persistiert und tragen in jeder API-Antwort `meta.source` und `meta.simulated`. Die Oberfläche kennzeichnet sie durchgängig (Badge „DEMO“, Kartenhinweis „Simulierte Positionen“).
 4. **Keine kostenpflichtigen Aufrufe ohne Freigabe.** Das TMS arbeitet ohne externe Routing-Anbieter, indem es Fahrstrecken schätzt (Abschnitt 5.2). Google-Routes-Aufrufe erfolgen ausschließlich im Modul „Tourenplanung & Optimierung“, nur auf ausdrückliche Nutzeraktion und innerhalb des vorhandenen Kostenlos-Kontingents.
-5. **Der Disponent entscheidet.** Ereignisse erzeugen Empfehlungen. Operative Änderungen an Touren werden erst nach Bestätigung durch den Disponenten wirksam (ab Phase 4).
+5. **Der Disponent entscheidet.** Ereignisse erzeugen Empfehlungen. Operative Änderungen aus Neuoptimierung, Ersatzplanung und automatischer Tagesplanung entstehen als Vorschlag und werden erst nach Bestätigung durch den Disponenten wirksam (Abschnitt 4.3).
 6. **Keine Rechtsverbindlichkeit aus Telematik.** Lenk- und Ruhezeiten im TMS sind Schätzungen aus Planung und simuliertem Verlauf. Sie ersetzen keine Tachographendaten nach VO (EU) Nr. 165/2014 und werden entsprechend beschriftet.
 
 ---
@@ -21,12 +21,12 @@ Stand: Phase 1 (Dezember 2026). Dieses Dokument beschreibt die Zielarchitektur, 
 ┌──────────────────────────── Browser (Next.js 16, React 19) ─────────────────────────────┐
 │  AppShell: Sidebar (12 Module) · Topbar (Suche, Ereignisse, Uhr, Status, Theme, Profil) │
 │  ┌───────────────┐ ┌──────────────────────┐ ┌───────────────┐ ┌──────────────────────┐ │
-│  │ Dashboard     │ │ Tourenplanung &      │ │ Live-Karte    │ │ Platzhalter-Module   │ │
-│  │ (TMS)         │ │ Optimierung (Bestand)│ │               │ │ Phase 2–6            │ │
+│  │ Dashboard     │ │ Tourenplanung &      │ │ Live-Karte    │ │ Fachmodule           │ │
+│  │ (TMS)         │ │ Optimierung (Bestand)│ │               │ │ (Phasen 2–6)         │ │
 │  └──────┬────────┘ └──────────┬───────────┘ └──────┬────────┘ └──────────────────────┘ │
-│         │ TmsDataProvider (Polling 15 s)     │ Übernahme einer Tour per sessionStorage │
+│         │ SessionProvider (Token) · TmsDataProvider (Polling 15 s) · Fahrer-App (mobil)  │
 └─────────┼────────────────────────────────────┼──────────────────────────────────────────┘
-          │ /api/tms/*  (Next.js-Proxy, nur GET)│ /api/optimize, /api/geocode … (Bestand)
+          │ /api/tms/* (Proxy, alle Methoden)  │ /api/optimize, /api/geocode … (Bestand)
 ┌─────────▼────────────────────────────────────▼──────────────────────────────────────────┐
 │ FastAPI (backend/main.py)                                                               │
 │  app/tms/api.py ──► Runtime.snapshot() ──► Dataset + SimClock + TmsConfig              │
@@ -52,19 +52,40 @@ Stand: Phase 1 (Dezember 2026). Dieses Dokument beschreibt die Zielarchitektur, 
 | `analytics.py` | Tagesstatistiken, 13 Kennzahlen, Finanzauswertung je Zeitraum. |
 | `alerts.py` | Regelbasierte Ereigniserkennung mit Schweregrad und Empfehlungen. |
 | `views.py` | Abbildung auf API-Antworten (Darstellungsschicht, keine Fachlogik). |
-| `api.py` | REST-Endpunkte unter `/api/tms`. |
+| `dataset.py` | Datenbestand eines Arbeitsbereichs (Stammdaten, Aufträge, Touren, Vorfälle, Vorschläge, Benutzer, Protokoll). |
+| `commands.py` | Schreibende Fachbefehle mit Validierung: Stammdaten, Aufträge (Statusautomat), Tourbildung mit Restriktionsprüfung (Kapazität, Führerschein, Anforderungen, Schicht, Abwesenheit, Wartung, Überschneidung). |
+| `execution.py` | Ausführung: Einfrieren des simulierten Verlaufs, Rückmeldungen (Start, Ankunft, Zustellung, Nichtzustellung), Ist-basierte Fortschreibung, Szenario-Injektion. |
+| `operations.py` | Orchestrierung der Fahrer-App- und Simulationsbefehle inklusive Auftragsstatus und Fahrzeugverfügbarkeit. |
+| `vrp.py` | Automatische Tagesplanung als CVRPTW mit heterogener Flotte (OR-Tools); Reihenfolge je Tour anschließend über `planning.plan_tour`. |
+| `proposals.py` | Vorschläge (Neuoptimierung, Ersatzfahrzeug, Tagesplanung) mit Vorher-Nachher-Kennwerten, Gültigkeit 15 min, Übernahme mit Revisionsprüfung. |
+| `auth.py` | Rollen, Rechte, Passwort-Hash (scrypt), signierte Sitzungstoken, Erstadministrator. |
+| `geocode.py`, `geo.py` | Adresssuche über OpenStreetMap Nominatim (gedrosselt, zwischengespeichert) oder Ortsverzeichnis ohne Netzzugriff; Entfernungsfunktionen. |
+| `api.py` | REST-Endpunkte unter `/api/tms` mit Rechteprüfung je Endpunkt und Audit-Protokoll. |
 
-Die API-Schicht arbeitet ausschließlich gegen `Runtime.snapshot()`. Ein späteres Repository mit Datenbank (Phase 2) ersetzt die Datenquelle, ohne Auswertung, Kennzahlen und Oberfläche zu verändern.
+Die API-Schicht arbeitet ausschließlich gegen `Runtime.snapshot()`. Die Datenhaltung ist austauschbar (`TMS_LIVE_STORE`: JSON-Datei, Cloud Firestore oder Arbeitsspeicher), ohne Auswertung, Kennzahlen und Oberfläche zu verändern.
+
+### 2.3 Arbeitsbereiche
+
+| | Demo | Betrieb |
+|---|---|---|
+| Kennzeichnung | `meta.source = "demo"`, `meta.simulated = true`, Badge „DEMO“ | `meta.source = "live"`, Badge „Betrieb“ |
+| Datenbestand | eigene Sandbox je Browsersitzung (Kopie des deterministischen Datensatzes; Verwerfen nach 4 h Inaktivität) | gemeinsamer Bestand, jede Änderung sofort gespeichert |
+| Uhr | Simulationsuhr (Start 10:30 Uhr, Pause, Tempo, Zeitsprung, Zurücksetzen) | Echtzeit |
+| Anmeldung | ohne Passwort, Rolle frei wählbar | E-Mail und Passwort; Konten verwaltet der Administrator |
+
+Beide Bereiche nutzen getrennte Objekte und Speicher; ein Sitzungstoken ist an genau einen Bereich gebunden.
 
 ### 2.2 Schichten im Frontend (`frontend/src/`)
 
 | Bereich | Inhalt |
 |---|---|
-| `app/(platform)/` | Routengruppe mit gemeinsamem `AppShell`-Layout: `/` (Dashboard), `/tourenplanung` (bestehender Optimierer), `/live-karte`, `/[module]` (Platzhalter mit geplantem Funktionsumfang). |
+| `app/(platform)/` | Routengruppe mit gemeinsamem `AppShell`-Layout und Rechteprüfung: `/` (Dashboard), `/tourenplanung` (bestehender Optimierer), `/live-karte`, `/auftraege`, `/disposition`, `/fahrer`, `/fuhrpark`, `/control-tower`, `/analytics`, `/kunden-finanzen`, `/einstellungen`; `/[module]` nur noch für das nicht umgesetzte API-Kostenmanagement. Außerhalb: `/anmelden`, `/fahrer-app` (mobil). |
 | `components/shell/` | Sidebar, Topbar, globale Suche, Ereigniszentrale, Systemstatus, Profilmenü, Simulationsuhr. |
 | `components/dashboard/` | KPI-Raster, Flottenkarte, Tourentabelle, Tourdetail, Fahrerübersicht, Finanzen, Schnellzugriffe. |
+| `components/modules/` | Fachmodule (Aufträge, Disposition mit Gantt und Tourbildung, Fahrer, Fuhrpark, Control Tower, Analytics, Kunden, Einstellungen, Anmeldung, Fahrer-App). |
+| `components/tms/`, `components/charts/` | Vorschlagsansicht, Touraktionen, Adressfeld mit Geokodierung; Diagramme (gruppierte Balken, Linie mit Zielwert) mit Tooltip und Tabellenansicht. |
 | `components/ui/` | Basiskomponenten (Card, Pill, Sparkline, Progress, Segmented, Skeleton/Empty/Error, Drawer/Dialog/Popover). |
-| `lib/tms/` | Typen, API-Client, Datenkontext (Polling), Formatierung, Statusfarben, KPI-Metadaten, CSV-Export, Übergabe an den Optimierer. |
+| `lib/tms/` | Sitzung und Rollen (`session.tsx`), Hooks für Laden und Aktionen mit Rückmeldung (`hooks.tsx`), Beschriftungen (`labels.ts`), Typen, API-Client, Datenkontext (Polling), Formatierung, Statusfarben, KPI-Metadaten, CSV-Export, Übergabe an den Optimierer. |
 | `lib/maps/provider.ts` | Kartenanbieter-Abstraktion: OSM aktiv; Mapbox und Google vorbereitet, aber deaktiviert (kostenpflichtig bzw. Schlüssel erforderlich). |
 | `i18n/` | Textkatalog `de.ts` mit `t()` und `statusLabel()`; Struktur für weitere Sprachen (z. B. `en.ts`) vorbereitet. |
 
@@ -128,9 +149,13 @@ Als Referenz dient die Auftragseingangsreihenfolge. Die Differenz beider Planung
 
 „Im Routenoptimierer öffnen“ schreibt Stopps, Standzeiten, Zeitfenster und Abfahrtszeit in den `sessionStorage` und ruft `/tourenplanung?tour=<id>` auf. Der Optimierer übernimmt diese Werte als Anfangszustand. Es wird **keine** Berechnung automatisch gestartet: Ein Google-Aufruf entsteht erst, wenn der Nutzer „Route optimieren“ wählt.
 
-### 4.3 Geplante Rückführung (Phase 4)
+### 4.3 Vorschläge und Bestätigung
 
-Eine Neuoptimierung offener Stopps erzeugt eine neue Tourversion (`version + 1`) als Vorschlag. Erst die Bestätigung durch den Disponenten macht sie verbindlich. Abgeschlossene Stopps bleiben unverändert.
+Neuoptimierung offener Stopps, Ersatzfahrzeug bei Ausfall und automatische Tagesplanung erzeugen einen **Vorschlag** mit Vorher-Nachher-Kennwerten (Strecke, Kosten, Verspätung, Zeitfensterverletzungen). Erst die Übernahme durch den Disponenten macht ihn wirksam; dabei wird die Revisionsnummer der betroffenen Touren geprüft. Hat sich eine Tour zwischenzeitlich geändert oder sind 15 Minuten vergangen, gilt der Vorschlag als veraltet und muss neu erstellt werden. Abgeschlossene Stopps bleiben unverändert.
+
+### 4.4 Automatische Tagesplanung (VRP)
+
+Offene Aufträge eines Depots und Tages werden als Capacitated Vehicle Routing Problem with Time Windows mit heterogener Flotte modelliert (Kapazität in Gewicht und Palettenstellplätzen, harte Zeitfenster, Fixkosten je Fahrzeug, maximale Einsatzdauer; Toth/Vigo 2014). Nicht zulässig einplanbare Aufträge werden über Disjunktionen ausgelassen und mit Begründung ausgewiesen. Die Reihenfolge je Tour bestimmt anschließend der bestehende Optimierer.
 
 ---
 
@@ -139,7 +164,7 @@ Eine Neuoptimierung offener Stopps erzeugt eine neue Tourversion (`version + 1`)
 ### 5.1 Datengenerierung
 
 - **Determinismus:** Der Zufallsgenerator wird aus Seed und Datum initialisiert. Gleiche Eingaben erzeugen identische Daten (getestet).
-- **Umfang:** 5 Depots mit je 8 Fahrzeugen und Fahrern, 27 Touren am Betriebstag, 100 Aufträge (einschließlich ungeplanter, dringender und stornierter Aufträge) sowie 35 Tage Historie ohne Sonntage.
+- **Umfang (bewusst überschaubar):** 2 Depots (Köln, Frankfurt am Main), 7 Kunden, 12 Fahrzeuge, 10 Fahrer, 7 Touren und rund 40 Aufträge am Betriebstag (einschließlich ungeplanter, dringender und neuer Aufträge) sowie 35 Tage Historie ohne Sonntage.
 - **Konsistenz:** Kapazitäten (Gewicht, Paletten), Führerscheinklassen, maximal eine Tour je Fahrer und Fahrzeug, referentielle Integrität (getestet).
 - **Szenarien:** Verspätung, ungeplanter Halt, Signalverlust, Routenabweichung, Fahrzeugausfall. Historie: 55 % planmäßig, 27 % Verspätung 15–40 min, 13 % Verspätung 40–95 min, Rest ungeplanter Halt. Diese Verteilung ist eine Modellannahme zur Erzeugung einer realistischen Termintreue um 95 % **[Quelle erforderlich: Branchenwerte zur Termintreue im Stückgut- und Teilladungsverkehr]**.
 
@@ -149,7 +174,11 @@ Straßenentfernung = Luftlinie (Haversine) × Umwegfaktor 1,3. Fahrzeit = Straß
 
 ### 5.3 Simulationsuhr
 
-Die Simulation beginnt beim Prozessstart um 10:30 Uhr des aktuellen Tages, läuft in Echtzeit und beginnt nach 19:30 Uhr von vorn. Pause, Geschwindigkeit, Zurücksetzen und das Setzen einer Uhrzeit sind im Backend vorhanden; die Bedienelemente folgen in Phase 3.
+Die Simulation beginnt beim Prozessstart um 10:30 Uhr des aktuellen Tages, läuft in Echtzeit und beginnt nach 19:30 Uhr von vorn. Start/Pause, Tempo (1×, 5×, 15×, 60×), Zeitsprung und Zurücksetzen sind über die Uhr in der Kopfleiste bedienbar (nur Demo, Rollen Administrator und Disponent).
+
+### 5.3a Ausführung und Rückmeldungen
+
+Solange eine Tour simuliert läuft, folgt sie dem Szenario (Abschnitt 5.4). Mit der ersten Rückmeldung aus der Fahrer-App oder einer Szenario-Injektion wird der bisherige Verlauf **eingefroren** und die Tour auf Rückmeldungen umgestellt (`execution_mode = "reported"`). Danach gelten gemeldete Ist-Zeiten; ETA und Verspätung offener Stopps werden aus dem aktuellen Ist-Stand fortgeschrieben. Die Reihenfolge der Meldungen ist erzwungen (Depotabfahrt → Ankunft → Zustellung oder Nichtzustellung → nächster Stopp → Rückkehr zum Depot).
 
 ### 5.4 Live-Auswertung
 
@@ -215,34 +244,46 @@ Ab Phase 4 werden Empfehlungen zu ausführbaren Vorschlägen mit Bestätigungsdi
 
 ## 8. Schnittstellen
 
-| Methode | Pfad | Inhalt |
-|---|---|---|
-| GET | `/api/tms/overview` | Kennzahlen, Touren, Fahrzeuge, Fahrer, Ereignisse, Meta |
-| GET | `/api/tms/tours/{id}` | Tourdetail mit Stopps, Kosten (Referenz/Plan/Ist), Pausen, Historie |
-| GET | `/api/tms/finance?period=today\|yesterday\|week\|month\|custom&from&to` | Kostenaufschlüsselung, Umsatz, Deckungsbeitrag, Tagesreihe |
-| GET | `/api/tms/orders`, `/drivers`, `/vehicles`, `/customers` | Stammdaten- und Bewegungslisten |
+Alle Endpunkte liegen unter `/api/tms` und verlangen – außer `auth/config`, `auth/demo` und `auth/login` – ein Bearer-Token. Die vollständige, maschinenlesbare Beschreibung liefert FastAPI unter `/docs`.
 
-Jede Antwort enthält `meta` mit `source`, `simulated`, `day`, `now`, Uhrstatus und Routingverfahren. Der Next.js-Proxy leitet nur GET-Anfragen auf `tms/…` weiter und prüft den Pfad gegen ein Muster ohne `..`.
+| Bereich | Endpunkte (Auszug) | Recht |
+|---|---|---|
+| Anmeldung | `POST auth/demo`, `POST auth/login`, `GET auth/me`, `POST auth/password` | – |
+| Lesen | `GET overview`, `tours`, `tours/{id}`, `dispatch`, `orders`, `drivers`, `vehicles`, `customers`, `depots`, `incidents`, `proposals` | `read` |
+| Finanzen, Analytics | `GET finance`, `GET analytics?period=week\|month\|custom` | `finance` |
+| Aufträge | `POST/PUT orders`, `POST orders/{id}/status`, `POST orders/import`, `GET/POST orders/{id}/notification` | `orders` |
+| Disposition | `POST tours/preview`, `POST tours`, `PATCH tours/{id}`, `POST tours/{id}/orders\|release\|unrelease\|cancel\|resume\|reoptimize\|replacement`, `POST dispatch/auto-plan`, `POST proposals/{id}/accept\|reject` | `dispatch` |
+| Stammdaten | `POST/PUT/DELETE customers`, `depots`, `vehicles`, `drivers`; Wartung, Abwesenheiten | `masterdata` bzw. `customers` |
+| Control Tower | `POST incidents/{id}` (Status, Zuständigkeit, Notiz) | `incidents` |
+| Simulation (nur Demo) | `POST sim`, `POST demo/reset`, `POST sim/tours/{id}/scenario` | `simulation` |
+| Fahrer-App | `GET driver/tours`, `POST driver/tours/{id}/start\|position\|activity\|incident`, `POST driver/tours/{id}/stops/{stop}/arrive\|complete\|fail` | `driver_app` |
+| Verwaltung | `GET/PUT settings`, `GET/POST/PATCH users`, `GET audit` | `settings`, `users`, `audit` |
+
+Rechte je Rolle: Administrator alle; Disponent alle außer Einstellungen, Benutzer und Protokoll; Controlling Lesen, Finanzen, Kunden und Protokoll; Lesezugriff nur Lesen; Fahrer nur Fahrer-App und nur eigene Touren. Jede Antwort enthält `meta` mit `source`, `simulated`, `day`, `now`, Uhrstatus und Routingverfahren. Der Next.js-Proxy leitet alle Methoden auf `tms/…` weiter, reicht den `Authorization`-Header durch und prüft den Pfad gegen ein Muster ohne `..`.
 
 ---
 
 ## 9. Sicherheit und Datenschutz
 
 - API-Schlüssel bleiben im Backend (Secret Manager in Cloud Run, lokal `.env`, nicht versioniert).
-- Das TMS verarbeitet in Phase 1 ausschließlich fiktive Personen- und Unternehmensdaten.
-- Rollen (Disponent, Fahrer, Administrator, Controlling) und Anmeldung folgen in Phase 6. Bis dahin ist die Plattform öffentlich lesbar, schreibende TMS-Endpunkte existieren noch nicht.
+- Die Demo verarbeitet ausschließlich fiktive Personen- und Unternehmensdaten.
+- Betrieb: Passwörter werden mit scrypt (RFC 7914) gehasht; Sitzungstoken sind mit HMAC-SHA256 signiert (Schlüssel `TMS_SESSION_SECRET` im Secret Manager) und 12 h gültig. Das Erstpasswort des Administrators wird beim Deployment erzeugt und liegt nur im Secret Manager; es sollte nach der ersten Anmeldung geändert werden.
+- Schreibende Aktionen werden mit Zeitpunkt, Benutzer, Rolle, Objekt und Änderung im Audit-Protokoll festgehalten.
+- Standortdaten werden in der Fahrer-App nur auf ausdrückliche Wahl, nur während einer laufenden Tour und höchstens alle 30 s übertragen. Ein Löschkonzept für Positionsdaten (Aufbewahrungsfrist) ist vor dem Produktiveinsatz festzulegen **[rechtliche Prüfung erforderlich]**.
+- Kundenbenachrichtigungen sind Entwürfe; es findet kein automatischer Versand statt.
 - Für den Produktivbetrieb mit Standortdaten von Beschäftigten sind eine Rechtsgrundlage nach Art. 6 DSGVO bzw. § 26 BDSG, eine Datenschutz-Folgenabschätzung nach Art. 35 DSGVO und ggf. eine Betriebsvereinbarung nach § 87 Abs. 1 Nr. 6 BetrVG zu prüfen **[rechtliche Prüfung erforderlich]**. Die Plattform behauptet keine Rechtskonformität.
 
 ---
 
-## 10. Bekannte Grenzen (Phase 1)
+## 10. Bekannte Grenzen
 
-1. Fahrstrecken sind geschätzt (Luftlinie × Umwegfaktor); für das TMS gibt es keine Straßengeometrie.
-2. Positionen, Verspätungen und Ereignisse sind simuliert.
-3. Lenkzeiten sind Schätzungen ohne Tachographendaten und ohne Sonderregeln (Verlängerung, geteilte Pause, Wochenruhezeit).
-4. Der Datenbestand liegt nur im Speicher; ein Neustart erzeugt ihn deterministisch neu.
+1. Fahrstrecken sind geschätzt (Luftlinie × Umwegfaktor); für das TMS gibt es keine Straßengeometrie und keine Verkehrslage.
+2. In der Demo sind Positionen, Verspätungen und Ereignisse simuliert; im Betrieb stammen Positionen ausschließlich aus der Fahrer-App (keine Telematik-Anbindung).
+3. Lenkzeiten sind Schätzungen ohne Tachographendaten und ohne Sonderregeln (Verlängerung, geteilte Pause, Wochenruhezeit); sie sind kein Nachweis.
+4. Die Datenhaltung ist auf einen Prozess ausgelegt (Cloud Run mit höchstens einer Instanz). Für mehrere Instanzen ist eine transaktionale Datenbank erforderlich.
 5. Das Kostenmodell kennt keine Gemeinkosten, keine Zuschläge und keine Wartezeitvergütung.
-6. Die Tourenbildung ist für die Demo vereinfacht (Zuordnung je Depot und Kapazität, danach Reihenfolgeoptimierung). Ein Vehicle Routing Problem mit Flottenzuordnung ist für Phase 4 vorgesehen.
+6. Nicht umgesetzt: API-Kostenmanagement (bewusst ausgenommen), Versand von Benachrichtigungen, PDF-Berichte, CO₂-Bilanzierung, englische Oberfläche, Anmeldung über einen Identitätsanbieter (OIDC).
+7. Adresssuche über Nominatim unterliegt dessen Nutzungsrichtlinie (höchstens 1 Anfrage je Sekunde, keine Massenabfragen); für größere Auftragsimporte sind Koordinaten mitzuliefern.
 
 ---
 

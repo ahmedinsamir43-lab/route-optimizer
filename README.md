@@ -1,6 +1,6 @@
 # Routenoptimierung und Transportmanagement
 
-> **Neu: Transport- und Flottenmanagement (Phase 1).** Die Webapp ist um eine Disponentenplattform mit Dashboard, Live-Karte, Tourenliste, Ereigniserkennung, Fahrerübersicht und Finanzauswertung erweitert. Der Routenoptimierer bleibt unverändert und liegt jetzt unter **Tourenplanung & Optimierung** (`/tourenplanung`). Das Dashboard (`/`) zeigt einen simulierten Betriebstag mit fiktiven Daten (5 Depots, 40 Fahrzeuge, 40 Fahrer, 100 Aufträge). Es ruft keine kostenpflichtigen Dienste auf. Architektur und Kennzahlendefinitionen stehen in [ARCHITECTURE.md](ARCHITECTURE.md), die Roadmap der Phasen 2–6 in [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md).
+> **Transport- und Flottenmanagement (Phasen 1–6).** Die Webapp enthält neben dem Routenoptimierer eine Disponentenplattform: Dashboard, Live-Karte, Auftragsmanagement (inkl. CSV-Import), Disposition mit Gantt-Zeitleiste und Tourbildung, automatische Tagesplanung (VRP), Fahrer, Fuhrpark, Control Tower mit Neuoptimierungs- und Ersatzvorschlägen, Analytics, Kunden und Finanzen, Einstellungen mit Benutzern und Audit-Protokoll sowie eine mobile **Fahrer-App** (`/fahrer-app`) mit GPS-Simulator. Operative Änderungen aus Vorschlägen werden erst nach Bestätigung durch den Disponenten wirksam. Die **Demo** (ohne Anmeldung, je Sitzung eine eigene Sandbox) umfasst 2 Depots, 10 Fahrer und 12 Fahrzeuge mit fiktiven Daten; der **Betrieb** speichert echte Daten getrennt davon (Anmeldung, Abschnitt 4.4). Das API-Kostenmanagement ist bewusst nicht umgesetzt. Das TMS ruft keine kostenpflichtigen Dienste auf. Architektur, Rechte und Grenzen: [ARCHITECTURE.md](ARCHITECTURE.md); Umsetzungsstand: [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md).
 
 Webapp zur Optimierung der Besuchsreihenfolge einer Tour nach **Fahrzeit**, **Fahrstrecke** oder **Gesamtkosten** (Kraftstoff- und Personalkosten). Die Gegenüberstellung mit der eingegebenen Reihenfolge weist die Ersparnis aus. Die Distanz- und Fahrzeitmatrix sowie die Detailrouten stammen aus der Google Maps Routes API; die Reihenfolge berechnet Google OR-Tools.
 
@@ -22,14 +22,16 @@ Webapp zur Optimierung der Besuchsreihenfolge einer Tour nach **Fahrzeit**, **Fa
 │   │   ├── security.py     Zugangspasswort und Ratenbegrenzung
 │   │   ├── polyline.py     Dekodierung von Encoded Polylines
 │   │   ├── maps_links.py   Google-Maps-Links für das Smartphone
-│   │   └── tms/            Transportmanagement: Domänenmodell, Demodaten, Live-Auswertung,
-│   │                       Kennzahlen, Finanzen, Ereignisse, API /api/tms/*
+│   │   └── tms/            Transportmanagement: Domänenmodell, Demodaten, Arbeitsbereiche,
+│   │                       Befehle, Ausführung, VRP, Vorschläge, Rollen, Kennzahlen,
+│   │                       Finanzen, Ereignisse, API /api/tms/*
 │   └── tests/              pytest (Formeln, Solver, API mit Mock, Sicherheit)
 └── frontend/               Next.js (output: standalone, Dockerfile)
     └── src/
         ├── app/            Layout, Design-Tokens, Proxy /api/[...path];
-        │                   (platform)/: Dashboard, Tourenplanung, Live-Karte, Modulplatzhalter
-        ├── components/     Dashboard, Stoppliste (Drag & Drop), Autovervollständigung,
+        │                   (platform)/: Dashboard, Tourenplanung, Live-Karte und Fachmodule;
+        │                   anmelden/, fahrer-app/
+        ├── components/     modules/ (Fachmodule), tms/, charts/, Dashboard, Stoppliste (Drag & Drop), Autovervollständigung,
         │                   Kostenparameter, Moduswahl, Ergebniskarten,
         │                   Google-Karte, OpenStreetMap-Ersatzkarte, Themenumschalter
         └── lib/            API-Client, Typen, Formatierung, Thema
@@ -104,10 +106,11 @@ Das Skript
 
 1. aktiviert die benötigten APIs,
 2. fragt den Serverschlüssel ab (Enter = automatisch erzeugen, beschränkt auf Routes API und Places API) und legt ihn im **Secret Manager** ab; mit `PASSWORD_PROTECTED=true` zusätzlich ein Zugangspasswort (Standard: öffentlich ohne Passwort),
-3. legt die Firestore-Datenbank für die Monatszähler an,
-4. baut und startet Backend (`route-optimizer-api`) und Frontend (`route-optimizer`) in `europe-west3`, je höchstens eine Instanz, ohne dauerhaft laufende Instanz,
-5. setzt Bereinigungsregeln für Container-Images und Quellarchive,
-6. gibt die URL der Webapp aus.
+3. erzeugt für das TMS einen Sitzungsschlüssel und ein Erstpasswort für den Administrator (Secrets `tms-session-secret`, `tms-admin-password`),
+4. legt die Firestore-Datenbank für die Monatszähler und die TMS-Betriebsdaten an,
+5. baut und startet Backend (`route-optimizer-api`) und Frontend (`route-optimizer`) in `europe-west3`, je höchstens eine Instanz, ohne dauerhaft laufende Instanz,
+6. setzt Bereinigungsregeln für Container-Images und Quellarchive,
+7. gibt die URL der Webapp und den Befehl zum Anzeigen des Erstpassworts aus.
 
 Standard ist der **Kostenlos-Modus** (Abschnitt 4). Den erweiterten Modus mit Live-Verkehr, Alternativrouten und Google-Karte aktiviert `COST_MODE=full PROJECT_ID=… ./deploy/cloudrun.sh`; er kann Kosten verursachen.
 
@@ -140,6 +143,11 @@ Bricht der Quell-Build mit einer Berechtigungsmeldung ab, benötigt das Standard
 | Backend | `FREE_AUTOCOMPLETE_PER_MONTH` | Monatsgrenze Adressvorschläge (Standard 9 000) |
 | Backend | `RATE_LIMIT_PER_MINUTE` | Optimierungen je Client und Minute (Standard 10) |
 | Backend | `DAILY_REQUEST_LIMIT` | Optimierungen je Tag und Instanz (Standard 300) |
+| Backend | `TMS_SESSION_SECRET` (Secret) | Signaturschlüssel der TMS-Sitzungstoken |
+| Backend | `TMS_ADMIN_EMAIL`, `TMS_ADMIN_PASSWORD` (Secret) | Erster Administrator; wird nur angelegt, solange kein Benutzer existiert |
+| Backend | `TMS_LIVE_STORE` | `firestore` (Cloud Run), `file` (lokal, `backend/data/tms-live.json`) oder `memory` |
+| Backend | `TMS_GEOCODER` | `nominatim` (OpenStreetMap, Standard) oder `offline` (Ortsverzeichnis) |
+| Backend | `TMS_DEMO_MAX_SANDBOXES` | Höchstzahl gleichzeitiger Demo-Sandboxen (Standard 40) |
 | Frontend | `BACKEND_URL` | URL des Backend-Dienstes |
 | Frontend | `MAPS_BROWSER_API_KEY` | Browserschlüssel für die Google-Karte (nur `full`) |
 | Frontend | `MAPS_MAP_ID` | Map-ID; leer = `DEMO_MAP_ID` (nur `full`) |
@@ -214,9 +222,23 @@ Standardmäßig ist die Webapp **öffentlich ohne Passwort** nutzbar, etwa für 
 - **Ratenbegrenzung:** höchstens `RATE_LIMIT_PER_MINUTE` Optimierungen und 60 Adressvorschläge je Client-IP und Minute.
 - **Schlüssel:** Im Kostenlos-Modus gibt es keinen Browserschlüssel; der Serverschlüssel liegt im Secret Manager, ist auf Routes API und Places API beschränkt und verlässt das Backend nicht.
 
+### 4.4 Anmeldung im TMS
+
+- **Demo:** Auf `/anmelden` „Demo starten“ wählen und eine Rolle festlegen (Disponent, Administrator, Controlling, Fahrer, Lesezugriff). Jede Browsersitzung erhält eine eigene Sandbox mit Simulationsuhr; Änderungen werden nicht gespeichert. Die Rolle lässt sich im Profilmenü wechseln.
+- **Betrieb:** Anmeldung mit `admin@tms.local` (bzw. dem beim Deployment gesetzten `TMS_ADMIN_EMAIL`) und dem Erstpasswort, das nur Sie in der Cloud Shell anzeigen können:
+
+```bash
+gcloud secrets versions access latest --secret=tms-admin-password
+```
+
+  Danach das Passwort im Profilmenü ändern und unter *Einstellungen → Benutzer* weitere Konten anlegen (Disponent, Controlling, Fahrer mit Zuordnung zu einem Fahrerdatensatz, Lesezugriff).
+- **Fahrer** melden sich mit ihrem Konto an und gelangen direkt in die Fahrer-App (`/fahrer-app`, für Smartphones ausgelegt).
+
+Rechtlicher Hinweis: Lenkzeitangaben sind Schätzungen; maßgeblich ist der Fahrtenschreiber. Vor dem Produktiveinsatz mit Standortdaten von Beschäftigten sind Datenschutz (DSGVO, BDSG) und Mitbestimmung (§ 87 Abs. 1 Nr. 6 BetrVG) zu prüfen **[rechtliche Prüfung erforderlich]**.
+
 ## 5. Oberfläche
 
-- **Plattform:** einklappbare Seitenleiste mit 12 Modulen. Noch nicht umgesetzte Module zeigen ihre Phase und den geplanten Funktionsumfang, aber keine Platzhalterdaten. Die Kopfleiste enthält globale Suche, Ereigniszentrale, Simulationsuhr, Systemstatus und Themenumschalter.
+- **Plattform:** einklappbare Seitenleiste mit 12 Modulen; Module ohne Recht der aktuellen Rolle zeigen einen Hinweis statt Daten. Das nicht umgesetzte API-Kostenmanagement ist als „geplant“ gekennzeichnet und zeigt keine Platzhalterdaten. Die Kopfleiste enthält globale Suche, Ereigniszentrale, Simulationsuhr, Systemstatus und Themenumschalter.
 - **Dashboard:** 13 berechnete Kennzahlen (ein- und ausblendbar, mit Formel und 14-Tage-Verlauf), Live-Karte, Ereignisse mit Empfehlungen, Tourentabelle (Filter, Sortierung, Suche, CSV-Export) mit Detailansicht, Fahrerübersicht und Finanzen nach Zeitraum. „Im Routenoptimierer öffnen“ übergibt eine Tour an den Optimierer, ohne automatisch eine Berechnung auszulösen.
 
 - **Dunkles Design** als Standard; der Umschalter oben rechts wechselt zum hellen Design, die Wahl bleibt im Browser gespeichert. Ein Inline-Skript setzt das Thema vor dem ersten Rendern, sodass beim Laden kein Wechsel sichtbar wird. Die Google-Karte folgt dem Thema (`colorScheme`).

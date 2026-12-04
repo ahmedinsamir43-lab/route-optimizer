@@ -40,10 +40,10 @@ export function SimulatedBadge({ className = "" }: { className?: string }) {
 export function PhaseBadge({ phase }: { phase: number }) {
   return (
     <span
-      title={`Geplant für Phase ${phase}`}
+      title={`Nicht Teil der aktuellen Ausbaustufe (ursprünglich Phase ${phase})`}
       className="rounded-md border border-line-strong px-1.5 py-px text-[10px] font-medium text-fg-subtle"
     >
-      Phase {phase}
+      geplant
     </span>
   );
 }

@@ -1,11 +1,12 @@
 "use client";
 
-import { ExternalLink, MapPin, Route as RouteIcon, Sparkles } from "lucide-react";
+import { ExternalLink, MapPin, Route as RouteIcon } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 
 import { Drawer } from "@/components/ui/Overlay";
-import { PhaseBadge, Pill, SimulatedBadge } from "@/components/ui/Pill";
+import { TourActions } from "@/components/tms/TourActions";
+import { Pill, SimulatedBadge } from "@/components/ui/Pill";
 import { Progress } from "@/components/ui/Progress";
 import { ErrorState, Skeleton } from "@/components/ui/States";
 import { statusLabel } from "@/i18n";
@@ -295,14 +296,8 @@ export function TourDrawer({
               <RouteIcon className="h-3.5 w-3.5" aria-hidden /> Im Routenoptimierer öffnen
               <ExternalLink className="h-3 w-3 opacity-80" aria-hidden />
             </button>
-            <span
-              className="inline-flex cursor-not-allowed items-center gap-1.5 rounded-lg border border-dashed border-line-strong px-3 py-1.5 text-xs text-fg-subtle"
-              title="Dynamische Neuoptimierung ab aktueller Fahrzeugposition mit Vorher-Nachher-Vergleich"
-            >
-              <Sparkles className="h-3.5 w-3.5" aria-hidden /> Live-Neuoptimierung{" "}
-              <PhaseBadge phase={4} />
-            </span>
           </div>
+          <TourActions tour={t} onChanged={() => setAttempt((a) => a + 1)} />
           <p className="text-[11px] text-fg-subtle">
             „Im Routenoptimierer öffnen“ übernimmt Stopps, Standzeiten und Zeitfenster. Die
             Berechnung dort nutzt echte Straßendaten (Google, Freikontingent) und startet erst nach

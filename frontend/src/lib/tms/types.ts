@@ -10,11 +10,11 @@ export interface LatLng {
 }
 
 export interface Meta {
-  source: "demo" | "production";
+  source: "demo" | "live";
   simulated: boolean;
   day: string;
   now: string;
-  clock: { running: boolean; speed: number };
+  clock: { running: boolean; speed: number; controllable: boolean };
   generated_at: string;
   routing: string;
 }
@@ -104,6 +104,16 @@ export interface TourRow {
   reference_distance_km: number;
   reference_cost: number;
   simulated: boolean;
+  rev: number;
+  execution_mode: "simulated" | "reported";
+  stored_status: string;
+  started: boolean;
+  notes: string | null;
+  load_pallets: number;
+  load_weight_kg: number;
+  window_violations_planned: number;
+  position_source: string;
+  service_date: string;
 }
 
 export interface TourDetail extends TourRow {
@@ -118,6 +128,14 @@ export interface TourDetail extends TourRow {
   optimization_mode: string;
   history: { at: string; status: string; note: string | null }[];
   scenario: string;
+}
+
+export interface MaintenanceEntry {
+  day: string;
+  kind: string;
+  odometer_km: number | null;
+  note: string | null;
+  cost_eur: number | null;
 }
 
 export interface VehicleRow {
@@ -138,6 +156,14 @@ export interface VehicleRow {
   pallets: number;
   volume_m3: number;
   telematics: string;
+  stored_availability: "available" | "in_use" | "maintenance" | "breakdown";
+  tour_number: string | null;
+  maintenance_due_km: number;
+  maintenance_due_date: string | null;
+  maintenance_log: MaintenanceEntry[];
+  license_class: string;
+  active: boolean;
+  notes: string | null;
 }
 
 export interface DriverRow {
@@ -164,6 +190,20 @@ export interface DriverRow {
   drive_time_source: "estimated" | "tachograph";
   completed_tours_30d: number;
   simulated: boolean;
+  phone: string;
+  email: string;
+  absences: Absence[];
+  shift_start: string;
+  shift_end: string;
+  active: boolean;
+  notes: string | null;
+  tours_today: { id: string; number: string; phase: string; start: string; end: string }[];
+}
+
+export interface Absence {
+  start: string;
+  end: string;
+  reason: string;
 }
 
 export interface Recommendation {
@@ -203,6 +243,7 @@ export interface Overview {
   notifications: Notification[];
   depots: Depot[];
   orders_summary: Record<string, number>;
+  pending_proposals: number;
 }
 
 export type FinancePeriod = "today" | "yesterday" | "week" | "month" | "custom";
@@ -234,4 +275,320 @@ export interface Finance {
   cost_per_km: number | null;
   cost_per_order: number | null;
   series: { date: string; cost: number; revenue: number; forecast: boolean }[];
+}
+
+// ------------------------------------------------------------------ Phasen 2–6
+
+export interface Location {
+  name: string;
+  address: string;
+  city: string;
+  lat: number;
+  lng: number;
+}
+
+export interface StatusChange {
+  at: string;
+  status: string;
+  note: string | null;
+}
+
+export interface OrderRow {
+  id: string;
+  number: string;
+  customer_id: string;
+  customer: string;
+  depot_id: string | null;
+  pickup_city: string;
+  delivery: Location;
+  delivery_city: string;
+  delivery_address: string;
+  delivery_window_start: string;
+  delivery_window_end: string;
+  priority: "normal" | "high" | "urgent";
+  weight_kg: number;
+  volume_m3: number;
+  pallets: number;
+  loading_minutes: number;
+  unloading_minutes: number;
+  requirements: string[];
+  notes: string | null;
+  reference: string | null;
+  price_eur: number;
+  status: string;
+  planning_status: string;
+  tour_id: string | null;
+  tour_number: string | null;
+  driver_id: string | null;
+  created_at: string;
+  history: StatusChange[];
+}
+
+export interface CustomerRow {
+  id: string;
+  name: string;
+  segment: string;
+  city: string;
+  sites: Location[];
+  depot_id: string | null;
+  contact_name: string | null;
+  email: string | null;
+  phone: string | null;
+  price_base_eur: number;
+  price_per_km_eur: number;
+  price_per_pallet_eur: number;
+  payment_terms_days: number;
+  active: boolean;
+  notes: string | null;
+  open_orders: number;
+}
+
+export interface DepotFull {
+  id: string;
+  name: string;
+  location: Location;
+  opening_from: string;
+  opening_to: string;
+  active: boolean;
+}
+
+export interface VehicleType {
+  code: string;
+  label: string;
+  payload_kg: number;
+  volume_m3: number;
+  pallets: number;
+  length_m: number;
+  width_m: number;
+  height_m: number;
+  fuel_type: string;
+  consumption_l_per_100km: number;
+  cost_per_km_eur: number;
+  fixed_cost_per_day_eur: number;
+  toll_eur_per_km: number;
+  avg_speed_kmh: number;
+  license_class: string;
+}
+
+export interface DispatchData {
+  meta: Meta;
+  date: string;
+  tours: TourRow[];
+  vehicles: {
+    id: string;
+    plate: string;
+    type: string;
+    type_code: string;
+    depot_id: string;
+    availability: string;
+    pallets: number;
+    payload_kg: number;
+    license_class: string;
+    driver_id: string | null;
+    active: boolean;
+  }[];
+  drivers: {
+    id: string;
+    name: string;
+    depot_id: string;
+    license_classes: string[];
+    shift_start: string;
+    shift_end: string;
+    vehicle_id: string | null;
+    absence: string | null;
+    status: string;
+    active: boolean;
+  }[];
+  depots: {
+    id: string;
+    name: string;
+    opening_from: string;
+    opening_to: string;
+    active: boolean;
+  }[];
+  orders: OrderRow[];
+}
+
+export interface ProposalStop {
+  kind: string;
+  order_id: string | null;
+  name: string;
+  city: string;
+  arrival: string;
+  exec_status: string;
+  window_end: string | null;
+  lat: number;
+  lng: number;
+}
+
+export interface ProposalTour {
+  id: string;
+  number: string;
+  driver_id: string | null;
+  vehicle_id: string | null;
+  planned_start: string;
+  planned_end: string;
+  distance_km: number;
+  cost: number;
+  revenue: number;
+  pallets: number;
+  window_violations: number;
+  stops: ProposalStop[];
+}
+
+export interface Proposal {
+  id: string;
+  kind: "reoptimize" | "replacement" | "auto_plan";
+  title: string;
+  status: "pending" | "accepted" | "rejected" | "stale";
+  created_at: string;
+  created_by: string;
+  tour_id: string | null;
+  summary: Record<string, unknown>;
+  unassigned: { order_id: string; number: string; reason: string }[];
+  decided_at: string | null;
+  decided_by: string | null;
+  tours: ProposalTour[];
+}
+
+export interface Incident extends Notification {
+  status: "open" | "acknowledged" | "in_progress" | "resolved";
+  assignee: string | null;
+  notes: { at: string; user: string; text: string }[];
+  source: "rule" | "driver_report";
+  active: boolean;
+  first_seen: string;
+  resolved_at?: string | null;
+}
+
+export interface AuditEntry {
+  id: string;
+  at: string;
+  user: string;
+  role: string;
+  action: string;
+  entity: string;
+  entity_id: string | null;
+  detail: string | null;
+}
+
+export interface UserRow {
+  id: string;
+  email: string;
+  name: string;
+  role: string;
+  driver_id: string | null;
+  active: boolean;
+  created_at: string;
+  last_login: string | null;
+}
+
+export interface SettingsData {
+  meta: Meta;
+  settings: Record<string, number> & { vehicle_types: VehicleType[] };
+  limits: Record<string, { min: number; max: number }>;
+  storage: string;
+  geocoder: string;
+}
+
+export interface GroupStats {
+  key: string;
+  label: string;
+  tours: number;
+  deliveries: number;
+  otd: number | null;
+  km: number;
+  cost: number;
+  revenue: number;
+  margin: number;
+  margin_percent: number | null;
+  cost_per_km: number | null;
+  utilization: number | null;
+  avg_delay: number | null;
+  pallets: number;
+}
+
+export interface Analytics {
+  meta: Meta;
+  period: FinancePeriod;
+  from: string;
+  to: string;
+  series: {
+    date: string;
+    tours: number;
+    deliveries: number;
+    otd: number | null;
+    cost: number;
+    revenue: number;
+    km: number;
+    cost_per_km: number | null;
+    utilization: number | null;
+    saved_km: number;
+    forecast: boolean;
+  }[];
+  by_depot: GroupStats[];
+  by_driver: GroupStats[];
+  by_vehicle_type: GroupStats[];
+  by_customer: GroupStats[];
+  late_deliveries: {
+    order: string;
+    customer: string;
+    tour: string;
+    date: string;
+    delay_minutes: number;
+    city: string;
+  }[];
+  cost_allocation: string;
+}
+
+export interface DriverStop {
+  id: string;
+  sequence: number;
+  kind: string;
+  name: string;
+  address: string;
+  city: string;
+  lat: number;
+  lng: number;
+  planned_arrival: string;
+  eta: string | null;
+  window_start: string | null;
+  window_end: string | null;
+  service_minutes: number;
+  exec_status: "open" | "arrived" | "done" | "failed" | "transferred";
+  actual_arrival: string | null;
+  actual_departure: string | null;
+  order_number: string | null;
+  customer: string | null;
+  contact: string | null;
+  pallets: number | null;
+  weight_kg: number | null;
+  reference: string | null;
+  requirements: string[];
+  notes: string | null;
+  pod_name: string | null;
+  exec_note: string | null;
+}
+
+export interface DriverTour {
+  id: string;
+  number: string;
+  status: string;
+  mode: "simulated" | "reported";
+  phase: string;
+  planned_start: string;
+  planned_end: string;
+  eta_end: string | null;
+  delay_minutes: number;
+  vehicle: { id: string; plate: string; type: string } | null;
+  depot: string;
+  activity: string | null;
+  started_at: string | null;
+  aborted: boolean;
+  remaining_drive_block_minutes: number;
+  remaining_drive_day_minutes: number;
+  breaks: { after_sequence: number; start: string; minutes: number }[];
+  stops: DriverStop[];
+  notes: string | null;
+  simulated: boolean;
 }

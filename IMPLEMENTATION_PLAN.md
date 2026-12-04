@@ -49,7 +49,7 @@ Stand: Dezember 2026, Branch `feature/tms-phase-1`. Ausgangspunkt ist der Checkp
 
 ## 2. Phasen
 
-### Phase 1 – Plattformgerüst und Disponenten-Dashboard ✅ (dieser Branch)
+### Phase 1 – Plattformgerüst und Disponenten-Dashboard ✅
 
 **Umfang**
 
@@ -75,42 +75,19 @@ Stand: Dezember 2026, Branch `feature/tms-phase-1`. Ausgangspunkt ist der Checkp
 - Lade-, Leer- und Fehlerzustände in allen Datenbereichen.
 - Keine horizontale Seitenverschiebung bei 390 px Breite.
 
-### Phase 2 – Stammdaten, Aufträge, Persistenz
+### Phasen 2–6 – umgesetzt ✅ (Branch `feature/tms-phases-2-6`)
 
-- Repository-Interface und SQLite/PostgreSQL (SQLAlchemy, Alembic). Demodaten als getrennter Mandant oder getrenntes Schema.
-- **Auftragsmanagement:** Liste, Anlage, Bearbeitung und Statuswechsel über `check_transition`; Import per CSV.
-- **Disposition:** Gantt-Ansicht je Fahrzeug und Tag; manuelle Zuordnung von Aufträgen zu Touren mit Kapazitäts- und Führerscheinprüfung.
-- **Fahrer:** Stammdaten, Qualifikationen, Abwesenheiten.
-- **Fuhrpark:** Fahrzeuge, Kapazitäten, Kostensätze, Wartungstermine.
-- Schreibende Endpunkte mit optimistischer Sperre (`Tour.version`).
+Die Phasen 2 bis 6 sind gemeinsam umgesetzt. Ausgenommen ist auf Wunsch des Auftraggebers das **API-Kostenmanagement**; das Modul bleibt als gekennzeichneter Platzhalter („geplant“) in der Navigation. Die Demo ist auf **2 Depots, 10 Fahrer und 12 Fahrzeuge** verkleinert, damit Abläufe überschaubar bleiben.
 
-### Phase 3 – Simulator und Fahrer-Backend
+| Phase | Umgesetzt | Abweichung vom ursprünglichen Plan (Begründung) |
+|---|---|---|
+| 2 – Stammdaten, Aufträge, Persistenz | Auftragsmanagement (Anlage, Bearbeitung, Freigabe, Storno mit Grund, Reaktivierung, CSV-Import mit Prüflauf und Vorlage, CSV-Export); Disposition mit Gantt je Fahrzeug bzw. Fahrer, Schichten, Sperrzeiten, „Tour bilden“ mit Restriktionsprüfung und Live-Vorschau, Aufträge zu laufenden Touren hinzufügen bzw. entfernen; Fahrer (Stammdaten, Qualifikationen, Abwesenheiten); Fuhrpark (Fahrzeuge, Kapazitäten, Kostensätze, Wartung) | Persistenz über austauschbare Speicher (`TMS_LIVE_STORE` = JSON-Datei, Cloud Firestore, Arbeitsspeicher) statt SQL: Firestore ist im Projekt bereits vorhanden und im kostenlosen Kontingent nutzbar; ein SQL-Dienst (Cloud SQL) verursacht laufende Kosten. Konkurrierende Änderungen werden über eine Revisionsnummer je Tour (`rev`) erkannt. |
+| 3 – Simulator und Fahrer-Backend | Simulationsuhr (Start/Pause, Tempo 1×/5×/15×/60×, Zeitsprung, Zurücksetzen); Szenario-Injektion (Stau, ungeplanter Halt, Abweichung, Signalverlust, Panne, Aufheben); Fahrer-App (`/fahrer-app`, mobil): Tourstart, Depotabfahrt, Ankunft, Zustellung mit Empfängername, Nichtzustellung mit Grund, Tätigkeit, Problemmeldung, Standortübertragung per Geräte-GPS oder GPS-Simulator | Positionsmeldungen nutzen dieselbe Schnittstelle für Gerät und Simulator; simulierte Positionen tragen `source = "simulator"`. |
+| 4 – Control Tower und Neuoptimierung | Vorfälle mit Status (offen, in Bearbeitung, erledigt), Zuständigkeit, Notizen und Empfehlungen; Neuoptimierung offener Stopps, Ersatzfahrzeug und VRP-Tagesplanung je Depot als **Vorschlag** mit Vorher-Nachher-Vergleich; Wirksamkeit erst nach Übernahme durch den Disponenten (Gültigkeit 15 min); Kundenbenachrichtigung als Entwurf | Kein Versand von E-Mails oder SMS: Entwürfe werden kopiert und als „versendet“ markiert, da ein Versanddienst kostenpflichtig wäre und eine Einwilligung der Empfänger voraussetzt. |
+| 5 – Analytics, Kunden und Finanzen | Zeitraum Woche/Monat/frei; Kennzahlen, Kosten und Erlös je Tag (Diagramm mit Tabellenansicht), Termintreue mit Zielwert, Vergleich nach Depot, Fahrer, Fahrzeugtyp und Kunde, Verspätungsliste, CSV-Export; Kunden mit Lieferstellen und Preisliste, Finanzübersicht je Kunde | API-Kostenmanagement nicht umgesetzt (Auftrag). PDF-Bericht nicht umgesetzt; CSV deckt den Export ab. CO₂-Bilanz nach DIN EN ISO 14083 nicht umgesetzt (erfordert belastbare Emissionsfaktoren). |
+| 6 – Sicherheit, Rollen, Einstellungen | Anmeldung (Demo ohne Passwort, Betrieb mit E-Mail und Passwort), Rollen Administrator, Disponent, Controlling, Fahrer, Lesezugriff mit Rechten je Endpunkt; Audit-Protokoll mit CSV-Export; Einstellungen (Parameter, Fahrzeugtypen, Depots, Benutzer); Passwortänderung | Anmeldung mit eigenem Benutzerkonto (scrypt-Passworthash nach RFC 7914, HMAC-signierte Sitzungstoken) statt OIDC, da kein Identitätsanbieter vorgegeben ist; OIDC bleibt als Erweiterung möglich. Englische Oberfläche nicht umgesetzt. |
 
-- Bedienelemente der Simulationsuhr (Start, Pause, Geschwindigkeit 1×–120×, Zurücksetzen, Zeitsprung).
-- Szenario-Injektion (Stau, Ausfall, Signalverlust) für Schulung und Vorführung.
-- Fahrer-App-Backend: Statusmeldungen, Zustellnachweis, Positionsmeldungen (Ingest-Endpunkt, Validierung, Ratenbegrenzung).
-- GPS-Simulator, der dieselbe Ingest-Schnittstelle bespielt wie echte Telematik.
-
-### Phase 4 – Control Tower und dynamische Neuoptimierung
-
-- Ereignisliste mit Bearbeitungsstatus (offen, in Bearbeitung, erledigt) und Zuständigkeit.
-- Neuoptimierung offener Stopps einer Tour über den bestehenden Optimierer; Ergebnis als Vorschlag (neue Tourversion) mit Vergleich und **Bestätigung durch den Disponenten**.
-- Tourübergreifende Umplanung (VRP mit mehreren Fahrzeugen über OR-Tools-Routing mit Kapazitäts- und Zeitfensterdimensionen).
-- Kundenbenachrichtigung als Entwurf (Versand erst nach Freigabe).
-
-### Phase 5 – Analytics, Kunden und Finanzen, API-Kostenmanagement
-
-- Auswertungen über frei wählbare Zeiträume (Termintreue, Kosten je km und Auftrag, Auslastung, Leerkilometer, CO₂ nach DIN EN ISO 14083).
-- Kunden- und Tourendeckungsbeiträge, Preisliste, Gutschriften.
-- API-Kostenmanagement: Anzeige der vorhandenen Kontingentzählung (`app/usage.py`), Budgets, Warnschwellen, Protokoll je Aufruf.
-- Exporte (CSV, PDF-Bericht).
-
-### Phase 6 – Sicherheit, Rollen, Einstellungen, Internationalisierung
-
-- Anmeldung (OIDC), Rollen und Rechte (Disponent, Fahrer, Administrator, Controlling, Lesezugriff).
-- Protokollierung von Änderungen (Audit-Log), Löschkonzept für Positionsdaten.
-- Einstellungen: Kostensätze, Zielwerte, Schwellenwerte (heute `TmsConfig`), Kartenanbieter.
-- Englische Oberfläche (`i18n/en.ts`) und Sprachumschaltung.
+**Abnahme (erfüllt):** 93 Backend-Tests, `ruff`, `prettier --check`, `eslint`, `tsc`, `next build` fehlerfrei; End-to-End-Durchlauf im Browser (Demo-Anmeldung, alle Module, Auftragsanlage, Auto-Planung mit Übernahme, Control Tower, Fahrer-App bis zur Zustellung) ohne Anwendungsfehler.
 
 ---
 
@@ -124,7 +101,7 @@ Stand: Dezember 2026, Branch `feature/tms-phase-1`. Ausgangspunkt ist der Checkp
 
 ---
 
-## 4. Lokaler Test von Phase 1
+## 4. Lokaler Test
 
 ```bash
 cd backend && uvicorn main:app --reload --port 8000
@@ -134,4 +111,4 @@ cd backend && uvicorn main:app --reload --port 8000
 cd frontend && npm run dev
 ```
 
-Danach `http://localhost:3000` öffnen. Ohne Google-Schlüssel funktionieren Dashboard und Live-Karte vollständig. Der Optimierer benötigt den Schlüssel erst bei „Route optimieren“.
+Danach `http://localhost:3000` öffnen; die Anmeldeseite bietet „Demo starten“ (Rollenwahl) und die Anmeldung für den Betrieb. Für den Betriebsbereich lokal vorab `TMS_ADMIN_EMAIL` und `TMS_ADMIN_PASSWORD` setzen; die Daten liegen dann in `backend/data/tms-live.json` (nicht versioniert). Ohne Google-Schlüssel funktionieren alle TMS-Module vollständig. Der Optimierer benötigt den Schlüssel erst bei „Route optimieren“.

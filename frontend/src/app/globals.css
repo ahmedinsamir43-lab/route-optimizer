@@ -46,6 +46,10 @@
   --inverse-fg: #080b14;
   --glass: rgb(17 24 39 / 0.72);
   --elevation: 0 1px 0 0 rgb(255 255 255 / 0.03) inset, 0 12px 32px -16px rgb(0 0 0 / 0.7);
+  /* Diagrammreihen (kategorial, feste Reihenfolge; validiert für den dunklen Hintergrund) */
+  --series-1: #338ced;
+  --series-2: #e76624;
+  --series-3: #00a888;
 }
 
 [data-theme="light"] {
@@ -84,9 +88,15 @@
   --inverse-fg: #ffffff;
   --glass: rgb(255 255 255 / 0.78);
   --elevation: 0 1px 2px 0 rgb(15 23 42 / 0.04), 0 8px 24px -16px rgb(15 23 42 / 0.18);
+  --series-1: #257de0;
+  --series-2: #f47230;
+  --series-3: #00b894;
 }
 
 @theme inline {
+  --color-series-1: var(--series-1);
+  --color-series-2: var(--series-2);
+  --color-series-3: var(--series-3);
   --color-canvas: var(--canvas);
   --color-surface: var(--surface);
   --color-surface-2: var(--surface-2);

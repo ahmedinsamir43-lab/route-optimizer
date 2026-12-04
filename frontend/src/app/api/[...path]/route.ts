@@ -4,20 +4,23 @@ import type { NextRequest } from "next/server";
  * Serverseitiger Proxy vom Browser (/api/*) zum FastAPI-Backend.
  *
  * BACKEND_URL wird zur Laufzeit gelesen, damit dasselbe Container-Image lokal und in
- * Cloud Run läuft. Weitergereicht werden nur Inhaltstyp, Zugangspasswort und Client-IP.
+ * Cloud Run läuft. Weitergereicht werden nur Inhaltstyp, Zugangspasswort, Sitzungstoken
+ * (Authorization) und Client-IP.
  */
 const ALLOWED = new Set(["health", "optimize", "auth/check", "places/autocomplete"]);
-/** Lesende TMS-Schnittstellen (Präfix tms/); nur Pfadzeichen ohne Sonderzeichen. */
-const TMS_PATH = /^tms\/[A-Za-z0-9_\-/]+$/;
+/** TMS-Schnittstellen (Präfix tms/); nur Pfadzeichen ohne Sonderzeichen. */
+const TMS_PATH = /^tms\/[A-Za-z0-9_\-/.]+$/;
+type Method = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 const TIMEOUT_MS = 90_000;
 
 function backendUrl(): string {
   return (process.env.BACKEND_URL || "http://localhost:8000").replace(/\/+$/, "");
 }
 
-async function proxy(request: NextRequest, method: "GET" | "POST"): Promise<Response> {
+async function proxy(request: NextRequest, method: Method): Promise<Response> {
   const path = request.nextUrl.pathname.replace(/^\/api\//, "");
-  if (!ALLOWED.has(path) && !(method === "GET" && TMS_PATH.test(path) && !path.includes(".."))) {
+  const tms = TMS_PATH.test(path) && !path.includes("..");
+  if (!(tms || (ALLOWED.has(path) && (method === "GET" || method === "POST")))) {
     return Response.json({ detail: "Nicht gefunden" }, { status: 404 });
   }
 
@@ -26,6 +29,8 @@ async function proxy(request: NextRequest, method: "GET" | "POST"): Promise<Resp
   if (contentType) headers.set("Content-Type", contentType);
   const password = request.headers.get("x-app-password");
   if (password) headers.set("X-App-Password", password);
+  const authorization = request.headers.get("authorization");
+  if (authorization && tms) headers.set("Authorization", authorization);
   const forwarded = request.headers.get("x-forwarded-for");
   if (forwarded) headers.set("X-Forwarded-For", forwarded);
 
@@ -34,7 +39,7 @@ async function proxy(request: NextRequest, method: "GET" | "POST"): Promise<Resp
     const response = await fetch(`${backendUrl()}/api/${path}${query}`, {
       method,
       headers,
-      body: method === "POST" ? await request.text() : undefined,
+      body: method === "GET" || method === "DELETE" ? undefined : await request.text(),
       cache: "no-store",
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
@@ -59,4 +64,16 @@ export function GET(request: NextRequest) {
 
 export function POST(request: NextRequest) {
   return proxy(request, "POST");
+}
+
+export function PUT(request: NextRequest) {
+  return proxy(request, "PUT");
+}
+
+export function PATCH(request: NextRequest) {
+  return proxy(request, "PATCH");
+}
+
+export function DELETE(request: NextRequest) {
+  return proxy(request, "DELETE");
 }

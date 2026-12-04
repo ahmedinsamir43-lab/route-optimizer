@@ -76,11 +76,15 @@ export function Dialog({
   onClose,
   title,
   children,
+  width = "max-w-lg",
+  footer,
 }: {
   open: boolean;
   onClose: () => void;
   title: React.ReactNode;
   children: React.ReactNode;
+  width?: string;
+  footer?: React.ReactNode;
 }) {
   const closeRef = useRef<HTMLButtonElement>(null);
   useEscape(open, onClose);
@@ -89,7 +93,7 @@ export function Dialog({
   }, [open]);
   if (!open) return null;
   return (
-    <div className="fixed inset-0 z-[1200] flex items-center justify-center p-4">
+    <div className="fixed inset-0 z-[1300] flex items-center justify-center p-4">
       <div
         className="absolute inset-0 bg-black/50 backdrop-blur-[2px]"
         onClick={onClose}
@@ -98,7 +102,8 @@ export function Dialog({
       <div
         role="dialog"
         aria-modal="true"
-        className="relative w-full max-w-lg rounded-2xl border border-line bg-surface shadow-2xl"
+        aria-label={typeof title === "string" ? title : undefined}
+        className={`relative flex max-h-[92vh] w-full ${width} flex-col rounded-2xl border border-line bg-surface shadow-2xl`}
       >
         <header className="flex items-center gap-3 border-b border-line px-5 py-3.5">
           <div className="min-w-0 flex-1 text-sm font-semibold text-fg">{title}</div>
@@ -112,7 +117,12 @@ export function Dialog({
             <X className="h-4 w-4" aria-hidden />
           </button>
         </header>
-        <div className="max-h-[75vh] overflow-y-auto p-5">{children}</div>
+        <div className="min-h-0 flex-1 overflow-y-auto p-5">{children}</div>
+        {footer && (
+          <footer className="flex flex-wrap items-center justify-end gap-2 border-t border-line px-5 py-3">
+            {footer}
+          </footer>
+        )}
       </div>
     </div>
   );

@@ -20,6 +20,9 @@
 #   RATE_LIMIT_PER_MINUTE, DAILY_REQUEST_LIMIT  Schutz vor Missbrauch
 #   FREE_MATRIX_ELEMENTS_PER_MONTH, FREE_ROUTES_PER_MONTH, FREE_AUTOCOMPLETE_PER_MONTH
 #                     Monatsgrenzen (Standard je 9000, unter den 10 000 freien Ereignissen)
+#   TMS_ADMIN_EMAIL   Anmeldename des ersten Administrators im Betriebsbereich
+#                     (Standard admin@tms.local; das Passwort wird erzeugt, siehe Ausgabe)
+#   TMS_GEOCODER      nominatim (Standard, OpenStreetMap, kostenfrei, gedrosselt) oder offline
 set -euo pipefail
 
 PROJECT_ID="${PROJECT_ID:?PROJECT_ID setzen, z. B. PROJECT_ID=mein-projekt ./deploy/cloudrun.sh}"
@@ -41,6 +44,11 @@ FREE_AUTOCOMPLETE_PER_MONTH="${FREE_AUTOCOMPLETE_PER_MONTH:-9000}"
 case "$COST_MODE" in free | full) ;; *) echo "COST_MODE muss free oder full sein." >&2; exit 1 ;; esac
 SECRET_MAPS_KEY="route-optimizer-maps-server-key"
 SECRET_PASSWORD="route-optimizer-app-password"
+SECRET_TMS_SESSION="tms-session-secret"
+SECRET_TMS_ADMIN="tms-admin-password"
+TMS_ADMIN_EMAIL="${TMS_ADMIN_EMAIL:-admin@tms.local}"
+TMS_GEOCODER="${TMS_GEOCODER:-nominatim}"
+case "$TMS_GEOCODER" in nominatim | offline) ;; *) echo "TMS_GEOCODER muss nominatim oder offline sein." >&2; exit 1 ;; esac
 BROWSER_KEY_ID="route-optimizer-browser"
 
 cd "$(dirname "$0")/.."
@@ -127,6 +135,11 @@ ensure_secret() {
     --member="serviceAccount:${RUNTIME_SA}" --role=roles/secretmanager.secretAccessor >/dev/null
 }
 
+# Zufallswert für Sitzungsschlüssel und Erstpasswort (nur bei fehlendem Secret verwendet)
+random_token() {
+  head -c 32 /dev/urandom | base64 | tr -d '=+/\n' | cut -c1-32
+}
+
 # Zugangspasswort zweimal abfragen, damit sich kein Tippfehler einschleicht.
 # Alternativ vorab setzen: APP_PASSWORD='...' PROJECT_ID=... ./deploy/cloudrun.sh
 ask_password() {
@@ -161,6 +174,12 @@ else
   echo "==> Öffentlicher Zugang ohne Passwort (Schutz: Monats- und Tagesgrenzen)"
 fi
 
+# TMS: Signaturschlüssel der Sitzungstoken und Erstpasswort des Administrators.
+# Beide werden erzeugt, falls sie fehlen, und verlassen den Secret Manager nicht.
+ensure_secret "$SECRET_TMS_SESSION" "TMS-Sitzungsschlüssel" "" "$(random_token)"
+ensure_secret "$SECRET_TMS_ADMIN" "TMS-Administratorpasswort" "" "$(random_token)"
+SECRETS="${SECRETS},TMS_SESSION_SECRET=${SECRET_TMS_SESSION}:latest,TMS_ADMIN_PASSWORD=${SECRET_TMS_ADMIN}:latest"
+
 # Bereits vorhandener, automatisch erzeugter Serverschlüssel: Places API ergänzen
 if gcloud services api-keys describe "$SERVER_KEY_NAME" >/dev/null 2>&1; then
   echo "==> Serverschlüssel: Routes API + Places API freigeben"
@@ -169,7 +188,7 @@ if gcloud services api-keys describe "$SERVER_KEY_NAME" >/dev/null 2>&1; then
     --api-target=service=places.googleapis.com >/dev/null
 fi
 
-echo "==> Firestore (Monatszähler für das Freikontingent)"
+echo "==> Firestore (Monatszähler für das Freikontingent und TMS-Betriebsdaten)"
 if ! gcloud firestore databases describe --database="(default)" >/dev/null 2>&1; then
   gcloud firestore databases create --database="(default)" --location="$REGION" \
     --type=firestore-native >/dev/null
@@ -179,12 +198,13 @@ retry gcloud projects add-iam-policy-binding "$PROJECT_ID" \
   --condition=None >/dev/null
 
 echo "==> Backend bereitstellen ($BACKEND_SERVICE)"
-# --max-instances 1 und min 0: Kosten nur bei Nutzung, im Cloud-Run-Freikontingent
+# --max-instances 1 und min 0: Kosten nur bei Nutzung, im Cloud-Run-Freikontingent.
+# Eine Instanz ist zugleich Voraussetzung für die Demo-Sandboxen (Arbeitsspeicher je Sitzung).
 gcloud run deploy "$BACKEND_SERVICE" \
   --source backend --region "$REGION" --allow-unauthenticated \
   --min-instances 0 --max-instances 1 --memory 512Mi --cpu 1 --timeout 120 \
   --set-secrets "$SECRETS" \
-  --set-env-vars "^;^COST_MODE=${COST_MODE};USAGE_STORE=firestore;RATE_LIMIT_PER_MINUTE=${RATE_LIMIT_PER_MINUTE};DAILY_REQUEST_LIMIT=${DAILY_REQUEST_LIMIT};FREE_MATRIX_ELEMENTS_PER_MONTH=${FREE_MATRIX_ELEMENTS_PER_MONTH};FREE_ROUTES_PER_MONTH=${FREE_ROUTES_PER_MONTH};FREE_AUTOCOMPLETE_PER_MONTH=${FREE_AUTOCOMPLETE_PER_MONTH};LIVE_TRAFFIC=${LIVE_TRAFFIC};FREE_MATRIX_TRAFFIC_ELEMENTS_PER_MONTH=${FREE_MATRIX_TRAFFIC_ELEMENTS_PER_MONTH};FREE_ROUTES_TRAFFIC_PER_MONTH=${FREE_ROUTES_TRAFFIC_PER_MONTH};DAILY_FRACTION=${DAILY_FRACTION}"
+  --set-env-vars "^;^COST_MODE=${COST_MODE};USAGE_STORE=firestore;RATE_LIMIT_PER_MINUTE=${RATE_LIMIT_PER_MINUTE};DAILY_REQUEST_LIMIT=${DAILY_REQUEST_LIMIT};FREE_MATRIX_ELEMENTS_PER_MONTH=${FREE_MATRIX_ELEMENTS_PER_MONTH};FREE_ROUTES_PER_MONTH=${FREE_ROUTES_PER_MONTH};FREE_AUTOCOMPLETE_PER_MONTH=${FREE_AUTOCOMPLETE_PER_MONTH};LIVE_TRAFFIC=${LIVE_TRAFFIC};FREE_MATRIX_TRAFFIC_ELEMENTS_PER_MONTH=${FREE_MATRIX_TRAFFIC_ELEMENTS_PER_MONTH};FREE_ROUTES_TRAFFIC_PER_MONTH=${FREE_ROUTES_TRAFFIC_PER_MONTH};DAILY_FRACTION=${DAILY_FRACTION};TMS_LIVE_STORE=firestore;TMS_ADMIN_EMAIL=${TMS_ADMIN_EMAIL};TMS_GEOCODER=${TMS_GEOCODER}"
 BACKEND_URL="$(gcloud run services describe "$BACKEND_SERVICE" --region "$REGION" --format='value(status.url)')"
 
 echo "==> Frontend bereitstellen ($FRONTEND_SERVICE)"
@@ -242,6 +262,11 @@ Fertig.
 
 Kostenmodus: ${COST_MODE}, Live-Verkehr: ${LIVE_TRAFFIC}, Passwort: ${PASSWORD_PROTECTED}
 Die Monatszähler begrenzen die Google-Anfragen auf die Freikontingente.
+
+TMS-Betrieb: Anmeldung unter ${FRONTEND_URL}/anmelden mit ${TMS_ADMIN_EMAIL}.
+Erstpasswort (nur in Ihrer Cloud Shell anzeigen, danach unter Profil ändern):
+  gcloud secrets versions access latest --secret=${SECRET_TMS_ADMIN}
+Die Demo ist ohne Anmeldung nutzbar und vom Betrieb getrennt.
 Optional: Notabschaltung (schaltet das Projekt bei Kosten ab, siehe README 4.2):
   PROJECT_ID=${PROJECT_ID} ./deploy/kill-switch.sh
 MSG

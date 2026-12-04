@@ -1,0 +1,218 @@
+"use client";
+
+import { usePathname, useRouter } from "next/navigation";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+
+import { api, setApiToken, setUnauthorizedHandler } from "./api";
+
+export type Role = "admin" | "dispatcher" | "controlling" | "driver" | "viewer";
+export type Permission =
+  | "read"
+  | "finance"
+  | "orders"
+  | "dispatch"
+  | "masterdata"
+  | "customers"
+  | "incidents"
+  | "simulation"
+  | "settings"
+  | "users"
+  | "audit"
+  | "driver_app";
+
+export interface Principal {
+  workspace: "demo" | "live";
+  role: Role;
+  role_label: string;
+  name: string;
+  user_id: string | null;
+  driver_id: string | null;
+  sid: string | null;
+  permissions: Permission[];
+}
+
+interface Stored {
+  token: string;
+  principal: Principal;
+}
+
+interface SessionApi {
+  session: Stored | null;
+  principal: Principal | null;
+  ready: boolean;
+  error: string | null;
+  can: (permission: Permission) => boolean;
+  loginDemo: (role: Role, driverId?: string) => Promise<Principal>;
+  loginLive: (email: string, password: string) => Promise<Principal>;
+  logout: () => void;
+  retry: () => void;
+}
+
+const KEY = "tms:session";
+const SID_KEY = "tms:demo-sid";
+const SessionContext = createContext<SessionApi | null>(null);
+
+function read<T>(key: string): T | null {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? (JSON.parse(raw) as T) : null;
+  } catch {
+    return null;
+  }
+}
+
+function write(key: string, value: unknown) {
+  try {
+    if (value === null) localStorage.removeItem(key);
+    else localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    /* Speicher nicht verfügbar: Sitzung nur im Arbeitsspeicher */
+  }
+}
+
+/** Öffentliche Seiten ohne automatische Demo-Anmeldung. */
+const PUBLIC = ["/anmelden"];
+
+/**
+ * Sitzung: Demo (ohne Passwort, eigene Sandbox) oder Betrieb (E-Mail und Passwort).
+ * Ohne gespeicherte Sitzung wird automatisch eine Demo-Sitzung als Disponent eröffnet.
+ */
+export function SessionProvider({ children }: { children: React.ReactNode }) {
+  const [session, setSession] = useState<Stored | null>(null);
+  const [ready, setReady] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  const pathname = usePathname();
+  const router = useRouter();
+  const started = useRef(false);
+
+  const apply = useCallback((next: Stored | null) => {
+    setApiToken(next?.token ?? null);
+    write(KEY, next);
+    if (next?.principal.sid) write(SID_KEY, next.principal.sid);
+    setSession(next);
+  }, []);
+
+  const loginDemo = useCallback(
+    async (role: Role, driverId?: string) => {
+      const sid = read<string>(SID_KEY);
+      const res = await api<Stored>("POST", "auth/demo", {
+        role,
+        sid: sid ?? undefined,
+        driver_id: driverId,
+      });
+      apply(res);
+      setError(null);
+      return res.principal;
+    },
+    [apply],
+  );
+
+  const loginLive = useCallback(
+    async (email: string, password: string) => {
+      const res = await api<Stored>("POST", "auth/login", { email, password });
+      apply(res);
+      setError(null);
+      return res.principal;
+    },
+    [apply],
+  );
+
+  const logout = useCallback(() => {
+    apply(null);
+    router.push("/anmelden");
+  }, [apply, router]);
+
+  // Start: gespeicherte Sitzung prüfen bzw. Demo-Sitzung eröffnen
+  useEffect(() => {
+    if (started.current && attempt === 0) return;
+    started.current = true;
+    let cancelled = false;
+    const stored = read<Stored>(KEY);
+    const run = async () => {
+      if (stored) {
+        setApiToken(stored.token);
+        try {
+          await api("GET", "auth/me");
+          if (!cancelled) setSession(stored);
+          return;
+        } catch {
+          setApiToken(null);
+          if (stored.principal.workspace === "demo") {
+            await loginDemo(stored.principal.role, stored.principal.driver_id ?? undefined);
+            return;
+          }
+          write(KEY, null);
+          if (!cancelled) router.push("/anmelden");
+          return;
+        }
+      }
+      if (!PUBLIC.includes(pathname)) await loginDemo("dispatcher");
+    };
+    run()
+      .catch((e: unknown) => {
+        if (!cancelled) setError(e instanceof Error ? e.message : String(e));
+      })
+      .finally(() => {
+        if (!cancelled) setReady(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+    // nur beim Start bzw. auf ausdrücklichen Wiederholungsversuch
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [attempt]);
+
+  // Abgelaufene Sitzung: Demo neu eröffnen, Betrieb zur Anmeldung
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      const current = read<Stored>(KEY);
+      if (current?.principal.workspace === "demo") {
+        void loginDemo(current.principal.role, current.principal.driver_id ?? undefined);
+      } else {
+        apply(null);
+        router.push("/anmelden");
+      }
+    });
+    return () => setUnauthorizedHandler(null);
+  }, [apply, loginDemo, router]);
+
+  const value = useMemo<SessionApi>(
+    () => ({
+      session,
+      principal: session?.principal ?? null,
+      ready,
+      error,
+      can: (p) => session?.principal.permissions.includes(p) ?? false,
+      loginDemo,
+      loginLive,
+      logout,
+      retry: () => setAttempt((a) => a + 1),
+    }),
+    [session, ready, error, loginDemo, loginLive, logout],
+  );
+
+  return <SessionContext.Provider value={value}>{children}</SessionContext.Provider>;
+}
+
+export function useSession(): SessionApi {
+  const ctx = useContext(SessionContext);
+  if (!ctx) throw new Error("useSession außerhalb von SessionProvider");
+  return ctx;
+}
+
+export const ROLE_OPTIONS: { value: Role; label: string; hint: string }[] = [
+  { value: "dispatcher", label: "Disponent", hint: "Aufträge, Disposition, Control Tower" },
+  { value: "admin", label: "Administrator", hint: "Alle Rechte inkl. Benutzer und Einstellungen" },
+  { value: "controlling", label: "Controlling", hint: "Kennzahlen, Finanzen, Kunden, Protokoll" },
+  { value: "driver", label: "Fahrer", hint: "Nur Fahrer-App" },
+  { value: "viewer", label: "Lesezugriff", hint: "Alle Ansichten ohne Änderungen" },
+];

@@ -6,19 +6,16 @@ import {
   FileDown,
   PlusCircle,
   Route as RouteIcon,
-  UserPlus,
+  Siren as UserPlus,
   type LucideIcon,
 } from "lucide-react";
 import Link from "next/link";
-
-import { PhaseBadge } from "@/components/ui/Pill";
 
 interface Action {
   label: string;
   icon: LucideIcon;
   href?: string;
   onClick?: () => void;
-  phase?: number;
   hint: string;
 }
 
@@ -33,9 +30,8 @@ export function QuickActions({
     {
       label: "Neuen Auftrag erstellen",
       icon: PlusCircle,
-      href: "/auftraege",
-      phase: 2,
-      hint: "Auftragsmanagement (Phase 2)",
+      href: "/auftraege?neu=1",
+      hint: "Auftragsmanagement",
     },
     {
       label: "Tour optimieren",
@@ -44,11 +40,10 @@ export function QuickActions({
       hint: "Routenoptimierer öffnen",
     },
     {
-      label: "Fahrer zuweisen",
+      label: "Ereignisse bearbeiten",
       icon: UserPlus,
-      href: "/disposition",
-      phase: 2,
-      hint: "Disposition (Phase 2)",
+      href: "/control-tower",
+      hint: "Control Tower: Ereignisse und Vorschläge",
     },
     {
       label: "Kritische Touren anzeigen",
@@ -60,8 +55,7 @@ export function QuickActions({
       label: "Tagesplanung öffnen",
       icon: CalendarRange,
       href: "/disposition",
-      phase: 2,
-      hint: "Disposition (Phase 2)",
+      hint: "Disposition: Gantt, Tourbildung, automatische Planung",
     },
     {
       label: "Bericht exportieren",
@@ -79,7 +73,6 @@ export function QuickActions({
           <>
             <a.icon className="h-4 w-4 shrink-0 text-accent-text" aria-hidden />
             <span className="min-w-0 flex-1 leading-tight">{a.label}</span>
-            {a.phase && <PhaseBadge phase={a.phase} />}
           </>
         );
         return a.href ? (
