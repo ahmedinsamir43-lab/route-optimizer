@@ -107,6 +107,8 @@ export const AUDIT_ACTION: Record<string, string> = {
   driver_activity: "Tätigkeit gemeldet",
   driver_report: "Meldung des Fahrers",
   password_change: "Passwort geändert",
+  pair_device: "Fahrergerät-Kopplung erzeugt",
+  device_login: "Anmeldung per Kopplungscode",
 };
 
 export const ENTITY: Record<string, string> = {

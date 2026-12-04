@@ -188,7 +188,7 @@ export function ProfileMenu() {
           <li>
             <button
               type="button"
-              onClick={logout}
+              onClick={() => logout()}
               className="flex w-full items-center gap-2.5 px-4 py-2 text-left text-fg-muted hover:bg-surface-2 hover:text-fg"
             >
               <LogOut className="h-4 w-4" aria-hidden /> Abmelden

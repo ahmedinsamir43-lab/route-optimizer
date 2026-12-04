@@ -523,3 +523,114 @@ def test_live_persistence_roundtrip(runtime: Runtime) -> None:
     assert "D-HAM" in reloaded.dataset.depots
     assert reloaded.dataset.audit and reloaded.dataset.audit[-1].entity == "depot"
     assert reloaded.dataset.source == "live" and not reloaded.dataset.simulated
+
+
+# --------------------------------------------------------------------------- Gerätekopplung
+
+
+def test_pairing_demo_joins_same_sandbox(client: TestClient) -> None:
+    from app.tms import api as tms_api
+
+    tms_api.login_limiter.reset()
+    dispatcher = demo(client, "dispatcher")
+    viewer = demo(client, "viewer", sid=dispatcher["_sid"])
+    assert (
+        client.post(
+            "/api/tms/auth/pair", headers=h(viewer), json={"driver_id": "F-001"}
+        ).status_code
+        == 403
+    )
+    r = client.post("/api/tms/auth/pair", headers=h(dispatcher), json={"driver_id": "F-001"})
+    assert r.status_code == 201, r.text
+    code = r.json()["code"]
+    assert len(code) == 6 and r.json()["path"] == f"/fahrer-app?code={code}"
+    r = client.post("/api/tms/auth/pair/redeem", json={"code": code})
+    assert r.status_code == 200, r.text
+    principal = r.json()["principal"]
+    assert principal["role"] == "driver" and principal["driver_id"] == "F-001"
+    assert principal["sid"] == dispatcher["_sid"]  # dieselbe Sandbox wie die Disposition
+    driver = {"Authorization": f"Bearer {r.json()['token']}"}
+    assert client.get("/api/tms/driver/tours", headers=driver).status_code == 200
+    # Einmalig gültig
+    assert client.post("/api/tms/auth/pair/redeem", json={"code": code}).status_code == 401
+    assert (
+        client.post(
+            "/api/tms/auth/pair", headers=h(dispatcher), json={"driver_id": "F-999"}
+        ).status_code
+        == 404
+    )
+    assert client.post("/api/tms/auth/pair/redeem", json={"code": "12ab56"}).status_code == 422
+
+
+def test_pairing_live_creates_device_account(
+    client: TestClient, runtime: Runtime, monkeypatch
+) -> None:  # noqa: ANN001
+    from app.tms import api as tms_api
+    from app.tms.auth import Principal, issue_token
+    from app.tms.domain import Role
+
+    tms_api.login_limiter.reset()
+    ws = runtime.live.workspace()
+    base = runtime.demo.base()
+    template = next(iter(base.drivers.values()))
+    with ws.lock:
+        ws.dataset.drivers["F-LIVE"] = template.model_copy(update={"id": "F-LIVE", "active": True})
+    dispo = Principal(workspace="live", role=Role.DISPATCHER, name="Dispo", user_id="U-TMP")
+    from datetime import datetime
+
+    from app.tms.domain import User
+
+    monkeypatch.setitem(
+        ws.dataset.users,
+        "U-TMP",
+        User(
+            id="U-TMP",
+            email="tmp@test.example",
+            name="Dispo",
+            role=Role.DISPATCHER,
+            password_hash="x",
+            created_at=datetime(2026, 1, 1),
+        ),
+    )
+    hd = {"Authorization": f"Bearer {issue_token(dispo)}"}
+    r = client.post("/api/tms/auth/pair", headers=hd, json={"driver_id": "F-LIVE"})
+    assert r.status_code == 201, r.text
+    accounts = [u for u in ws.dataset.users.values() if u.driver_id == "F-LIVE"]
+    assert len(accounts) == 1 and accounts[0].role == Role.DRIVER
+    r = client.post("/api/tms/auth/pair/redeem", json={"code": r.json()["code"]})
+    assert r.status_code == 200, r.text
+    principal = r.json()["principal"]
+    assert principal["workspace"] == "live" and principal["driver_id"] == "F-LIVE"
+    driver = {"Authorization": f"Bearer {r.json()['token']}"}
+    assert client.get("/api/tms/driver/tours", headers=driver).status_code == 200
+    # zweite Kopplung nutzt dasselbe Konto
+    client.post("/api/tms/auth/pair", headers=hd, json={"driver_id": "F-LIVE"})
+    assert len([u for u in ws.dataset.users.values() if u.driver_id == "F-LIVE"]) == 1
+
+
+def test_driver_takes_over_running_simulated_tour(client: TestClient) -> None:
+    dispatcher = demo(client, "dispatcher")
+    sim(client, dispatcher, action="pause")
+    overview = client.get("/api/tms/overview", headers=h(dispatcher)).json()
+    running = next(t for t in overview["tours"] if t["status"] == "in_progress")
+    driver = demo(client, "driver", sid=dispatcher["_sid"], driver_id=running["driver"]["id"])
+    tours = client.get("/api/tms/driver/tours", headers=h(driver)).json()["tours"]
+    view = next(t for t in tours if t["id"] == running["id"])
+    # Anzeige folgt der Simulation: gestartet, erster Stopp bereits erledigt
+    assert view["status"] == "in_progress" and view["started_at"] is not None
+    assert view["stops"][0]["exec_status"] == "done"
+    nxt = next(s for s in view["stops"] if s["exec_status"] in ("open", "arrived"))
+    action = "complete" if nxt["exec_status"] == "arrived" else "arrive"
+    r = client.post(
+        f"/api/tms/driver/tours/{running['id']}/stops/{nxt['id']}/{action}",
+        headers=h(driver),
+        json={},
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["tour"]["mode"] == "reported" and r.json()["tour"]["status"] == "in_progress"
+    # Abgeschlossene simulierte Touren erscheinen als abgeschlossen
+    done = [t for t in overview["tours"] if t["status"] == "completed"]
+    if done:
+        other = demo(client, "driver", sid=dispatcher["_sid"], driver_id=done[0]["driver"]["id"])
+        views = client.get("/api/tms/driver/tours", headers=h(other)).json()["tours"]
+        assert next(t for t in views if t["id"] == done[0]["id"])["status"] == "completed"

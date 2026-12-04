@@ -1,9 +1,11 @@
 "use client";
 
-import { CalendarOff, Pencil, Plus, Trash2, Users } from "lucide-react";
+import { CalendarOff, Pencil, Plus, Smartphone, Trash2, Users } from "lucide-react";
+import { useSearchParams } from "next/navigation";
 import { useState } from "react";
 
 import { PageHeader } from "@/components/shell/AppShell";
+import { PairDriverDialog } from "@/components/tms/PairDriverDialog";
 import { Card } from "@/components/ui/Card";
 import {
   Button,
@@ -338,6 +340,11 @@ export function DriversModule() {
   const [filter, setFilter] = useState<"active" | "inactive" | "all">("active");
   const [selected, setSelected] = useState<string | null>(null);
   const [editing, setEditing] = useState<DriverRow | "new" | null>(null);
+  const params = useSearchParams();
+  // ?koppeln=1 (Schnellzugriff im Dashboard) öffnet den Kopplungsdialog direkt
+  const [pairFor, setPairFor] = useState<string | null>(() =>
+    params.get("koppeln") ? (params.get("fahrer") ?? "") : null,
+  );
   const [absence, setAbsence] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const { busy, run } = useAction();
@@ -359,16 +366,23 @@ export function DriversModule() {
         title="Fahrer"
         description="Stammdaten, Verfügbarkeit, Abwesenheiten und geschätzte Lenkzeiten"
         actions={
-          can("masterdata") && (
-            <Button
-              variant="primary"
-              icon={Plus}
-              disabled={!depots.data || !vehicles.data}
-              onClick={() => setEditing("new")}
-            >
-              Neuer Fahrer
-            </Button>
-          )
+          <>
+            {can("dispatch") && (
+              <Button icon={Smartphone} onClick={() => setPairFor("")}>
+                Fahrergerät koppeln
+              </Button>
+            )}
+            {can("masterdata") && (
+              <Button
+                variant="primary"
+                icon={Plus}
+                disabled={!depots.data || !vehicles.data}
+                onClick={() => setEditing("new")}
+              >
+                Neuer Fahrer
+              </Button>
+            )}
+          </>
         }
       />
       <div className="px-4 pb-8 sm:px-6">
@@ -517,6 +531,17 @@ export function DriversModule() {
                 </div>
               )}
             </dl>
+            {can("dispatch") && current.active && (
+              <Button
+                size="sm"
+                variant="primary"
+                icon={Smartphone}
+                className="self-start"
+                onClick={() => setPairFor(current.id)}
+              >
+                Fahrer-App koppeln (QR-Code)
+              </Button>
+            )}
             {can("masterdata") && (
               <div className="flex flex-wrap gap-2">
                 <Button size="sm" icon={Pencil} onClick={() => setEditing(current)}>
@@ -642,6 +667,14 @@ export function DriversModule() {
           }
         }}
       />
+      {pairFor !== null && (
+        <PairDriverDialog
+          key={pairFor}
+          open
+          driverId={pairFor || undefined}
+          onClose={() => setPairFor(null)}
+        />
+      )}
     </>
   );
 }

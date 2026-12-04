@@ -242,13 +242,20 @@ Ab Phase 4 werden Empfehlungen zu ausführbaren Vorschlägen mit Bestätigungsdi
 
 ---
 
+### 7a Fahrergeräte und Android-App
+
+- **Kopplungscode:** `POST auth/pair` (Recht `dispatch`) erzeugt einen sechsstelligen Code für einen Fahrer, `POST auth/pair/redeem` (öffentlich, 8 Versuche je Minute und IP) löst ihn einmalig ein. Codes liegen nur im Arbeitsspeicher (eine Backend-Instanz) und gelten 10 Minuten. Demo: Die Fahrersitzung erhält dieselbe Sandbox-ID wie die Disposition. Betrieb: Es wird das aktive Fahrerkonto verwendet oder ein Gerätekonto mit unbekanntem Zufallspasswort angelegt.
+- **Übernahme simulierter Touren:** Die Fahrer-App zeigt laufende simulierte Touren mit ihrem simulierten Fortschritt. Die erste Rückmeldung friert diesen Stand ein und gleicht den gespeicherten Status an (`in_progress`, `completed`, `aborted`).
+- **Android-App (`android-app/`):** Capacitor-Hülle, die `<Webapp>/fahrer-app` lädt. Über die Capacitor-Brücke nutzt die Fahrer-App das Plugin *background-geolocation* (Vordergrunddienst, Benachrichtigung „Tour läuft – Standort wird übertragen“); im Browser bleibt es bei `navigator.geolocation` bei geöffneter Seite. Positionen werden höchstens alle 30 s und nur während einer laufenden Tour gesendet.
+
 ## 8. Schnittstellen
 
 Alle Endpunkte liegen unter `/api/tms` und verlangen – außer `auth/config`, `auth/demo` und `auth/login` – ein Bearer-Token. Die vollständige, maschinenlesbare Beschreibung liefert FastAPI unter `/docs`.
 
 | Bereich | Endpunkte (Auszug) | Recht |
 |---|---|---|
-| Anmeldung | `POST auth/demo`, `POST auth/login`, `GET auth/me`, `POST auth/password` | – |
+| Anmeldung | `POST auth/demo`, `POST auth/login`, `POST auth/pair/redeem`, `GET auth/me`, `POST auth/password` | – |
+| Gerätekopplung | `POST auth/pair` | `dispatch` |
 | Lesen | `GET overview`, `tours`, `tours/{id}`, `dispatch`, `orders`, `drivers`, `vehicles`, `customers`, `depots`, `incidents`, `proposals` | `read` |
 | Finanzen, Analytics | `GET finance`, `GET analytics?period=week\|month\|custom` | `finance` |
 | Aufträge | `POST/PUT orders`, `POST orders/{id}/status`, `POST orders/import`, `GET/POST orders/{id}/notification` | `orders` |

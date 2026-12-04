@@ -4,8 +4,11 @@ import {
   AlertTriangle,
   ArrowLeft,
   Coffee,
+  FlaskConical,
+  Link2,
   Loader2,
   LocateFixed,
+  LogIn,
   LogOut,
   MapPin,
   Navigation,
@@ -30,6 +33,7 @@ import { api, enc } from "@/lib/tms/api";
 import { fmt } from "@/lib/tms/format";
 import { useAction, useResource } from "@/lib/tms/hooks";
 import { ACTIVITY, STOP_STATUS, joinAddress } from "@/lib/tms/labels";
+import { BackgroundGeolocation, isNativeApp, useNativeApp } from "@/lib/tms/native";
 import { useSession } from "@/lib/tms/session";
 import type { DriverRow, DriverStop, DriverTour, Meta } from "@/lib/tms/types";
 
@@ -60,7 +64,9 @@ function useTracking(tour: DriverTour | null, query: string, onSent: (msg: strin
   const [last, setLast] = useState<string | null>(null);
   const simPos = useRef<[number, number] | null>(null);
   const lastSent = useRef(0);
-  const tourId = tour?.id;
+  // Nach Tourende wird nichts mehr übertragen (Datensparsamkeit)
+  const tourId =
+    tour && !["completed", "cancelled", "aborted"].includes(tour.status) ? tour.id : undefined;
   const nextStop = tour?.stops.find((s) => s.exec_status === "open" || s.exec_status === "arrived");
   const lastDone = tour
     ? [...tour.stops].reverse().find((s) => s.exec_status === "done" || s.exec_status === "failed")
@@ -68,6 +74,7 @@ function useTracking(tour: DriverTour | null, query: string, onSent: (msg: strin
   const target = nextStop ? ([nextStop.lat, nextStop.lng] as [number, number]) : null;
   const origin = lastDone ?? tour?.stops[0];
   const originPos = origin ? ([origin.lat, origin.lng] as [number, number]) : null;
+  const simTarget = mode === "simulator" && target ? `${target[0]},${target[1]}` : "";
 
   useEffect(() => {
     if (mode === "off" || !tourId) return;
@@ -94,6 +101,50 @@ function useTracking(tour: DriverTour | null, query: string, onSent: (msg: strin
         setMode("off");
       }
     };
+    if (mode === "device" && isNativeApp()) {
+      // Android-App: Vordergrunddienst, Positionen auch bei gesperrtem Bildschirm
+      let watcher: string | null = null;
+      let stopped = false;
+      BackgroundGeolocation.addWatcher(
+        {
+          backgroundTitle: "Tour läuft – Standort wird übertragen",
+          backgroundMessage: "Nur während der Tour; Beenden über „Standortübertragung: Aus“.",
+          requestPermissions: true,
+          stale: false,
+          distanceFilter: 25,
+        },
+        (loc, err) => {
+          if (err) {
+            onSent(
+              err.code === "NOT_AUTHORIZED"
+                ? "Standortberechtigung fehlt. Bitte in den App-Einstellungen „Immer zulassen“ wählen."
+                : `Standort nicht verfügbar: ${err.message}`,
+            );
+            if (err.code === "NOT_AUTHORIZED") void BackgroundGeolocation.openSettings();
+            setMode("off");
+            return;
+          }
+          if (!loc) return;
+          const now = Date.now();
+          if (now - lastSent.current < POSITION_INTERVAL_MS) return;
+          lastSent.current = now;
+          void send(loc.latitude, loc.longitude, "driver_app", loc.accuracy);
+        },
+      ).then(
+        (id) => {
+          if (stopped) void BackgroundGeolocation.removeWatcher({ id });
+          else watcher = id;
+        },
+        (e: unknown) => {
+          onSent(`Hintergrund-GPS nicht verfügbar: ${e instanceof Error ? e.message : String(e)}`);
+          setMode("off");
+        },
+      );
+      return () => {
+        stopped = true;
+        if (watcher) void BackgroundGeolocation.removeWatcher({ id: watcher });
+      };
+    }
     if (mode === "device") {
       if (!("geolocation" in navigator)) return;
       const id = navigator.geolocation.watchPosition(
@@ -127,9 +178,9 @@ function useTracking(tour: DriverTour | null, query: string, onSent: (msg: strin
     tick();
     const id = window.setInterval(tick, 10_000);
     return () => window.clearInterval(id);
-    // Ziel/Ursprung über Stopp-Koordinaten; Neustart nur bei Moduswechsel oder neuem Ziel
+    // Ziel/Ursprung über Stopp-Koordinaten; Neustart nur bei Moduswechsel bzw. (Simulator) neuem Ziel
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mode, tourId, target?.[0], target?.[1], query]);
+  }, [mode, tourId, query, simTarget]);
 
   return { mode, setMode, last };
 }
@@ -320,6 +371,7 @@ function TourView({
   const [text, setText] = useState("");
   const [incidentKind, setIncidentKind] = useState("delay");
   const [notice, setNotice] = useState<string | null>(null);
+  const native = useNativeApp();
   const tracking = useTracking(tour, query, setNotice);
   const started = Boolean(tour.started_at) || tour.phase === "in_progress";
   const finished = ["completed", "cancelled", "aborted"].includes(tour.status);
@@ -454,7 +506,7 @@ function TourView({
             {(
               [
                 ["off", "Aus"],
-                ["device", "Geräte-GPS"],
+                ["device", native ? "GPS (Hintergrund)" : "Geräte-GPS"],
                 ...(meta.simulated ? [["simulator", "Simulator"]] : []),
               ] as [typeof tracking.mode, string][]
             ).map(([m, l]) => (
@@ -479,7 +531,9 @@ function TourView({
             {tracking.mode === "off"
               ? "Es werden keine Standortdaten übertragen."
               : tracking.mode === "device"
-                ? "Standort wird nur während der Tour höchstens alle 30 s übertragen."
+                ? native
+                  ? "Standort wird während der Tour höchstens alle 30 s übertragen – auch bei gesperrtem Bildschirm (Benachrichtigung sichtbar)."
+                  : "Standort wird nur während der Tour und nur bei geöffneter App höchstens alle 30 s übertragen."
                 : "Simulierte Positionen auf dem Weg zum nächsten Stopp (als simuliert gekennzeichnet)."}
             {tracking.last && ` Zuletzt gesendet ${fmt.clock(tracking.last)}.`}
           </p>
@@ -655,9 +709,125 @@ function TourView({
   );
 }
 
+/** Startbildschirm ohne Sitzung: Kopplungscode, Demo oder Anmeldung mit Benutzerkonto. */
+function DriverStart({ initialError }: { initialError?: string | null }) {
+  const { loginDemo, redeemCode } = useSession();
+  const [code, setCode] = useState("");
+  const [busy, setBusy] = useState<"code" | "demo" | null>(null);
+  const [error, setError] = useState<string | null>(initialError ?? null);
+  const digits = code.replace(/\D/g, "").slice(0, 6);
+
+  const pair = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy("code");
+    setError(null);
+    try {
+      await redeemCode(digits);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  return (
+    <div className="flex flex-col gap-4">
+      <section className="flex flex-col gap-3 rounded-2xl border border-line bg-surface p-4 shadow-card">
+        <h2 className="flex items-center gap-2 text-base font-semibold text-fg">
+          <Link2 className="h-4 w-4 text-accent-text" aria-hidden /> Mit der Disposition koppeln
+        </h2>
+        <p className="text-xs text-fg-muted">
+          Die Disposition erzeugt unter <em>Fahrer → Fahrergerät koppeln</em> einen sechsstelligen
+          Code (10 Minuten gültig). Alternativ den angezeigten QR-Code mit der Kamera scannen.
+        </p>
+        <form onSubmit={pair} className="flex gap-2">
+          <Input
+            aria-label="Kopplungscode"
+            inputMode="numeric"
+            autoComplete="one-time-code"
+            placeholder="123 456"
+            value={digits}
+            onChange={(e) => setCode(e.target.value)}
+            className="h-12 flex-1 text-center font-mono text-xl tracking-[0.3em]"
+          />
+          <Button
+            type="submit"
+            variant="primary"
+            className="h-12"
+            busy={busy === "code"}
+            disabled={digits.length !== 6 || busy !== null}
+          >
+            Koppeln
+          </Button>
+        </form>
+        {error && (
+          <p role="alert" className="text-sm text-bad-text">
+            {error}
+          </p>
+        )}
+      </section>
+
+      <section className="flex flex-col gap-2 rounded-2xl border border-line bg-surface p-4">
+        <h2 className="text-sm font-semibold text-fg">Weitere Möglichkeiten</h2>
+        <Button
+          icon={FlaskConical}
+          busy={busy === "demo"}
+          disabled={busy !== null}
+          onClick={async () => {
+            setBusy("demo");
+            setError(null);
+            try {
+              await loginDemo("driver");
+            } catch (err) {
+              setError(err instanceof Error ? err.message : String(err));
+            } finally {
+              setBusy(null);
+            }
+          }}
+        >
+          Demo als Fahrer ausprobieren
+        </Button>
+        <p className="text-[11px] text-fg-subtle">
+          Eigene Demo mit simulierten Daten, ohne Verbindung zu einer Disposition.
+        </p>
+        <Link
+          href="/anmelden"
+          className="mt-1 inline-flex items-center justify-center gap-1.5 rounded-lg border border-line px-3 py-1.5 text-sm text-fg hover:bg-surface-2"
+        >
+          <LogIn className="h-4 w-4" aria-hidden /> Mit Benutzerkonto anmelden
+        </Link>
+      </section>
+    </div>
+  );
+}
+
 /** Fahrer-App: Touren des Fahrers, Stoppabwicklung, Tätigkeit, Standort, Meldungen. */
 export function DriverApp() {
-  const { principal, ready, error, retry, can, loginDemo, logout } = useSession();
+  const { principal, ready, error, retry, can, loginDemo, logout, redeemCode } = useSession();
+  const [codeError, setCodeError] = useState<string | null>(null);
+  const [redeeming, setRedeeming] = useState(false);
+  const handled = useRef(false);
+
+  // QR-Link ?code=123456: Code einmalig einlösen, danach aus der Adresse entfernen
+  useEffect(() => {
+    if (!ready || handled.current) return;
+    handled.current = true;
+    const code = new URLSearchParams(window.location.search).get("code");
+    if (!code) return;
+    window.history.replaceState(null, "", window.location.pathname);
+    if (!/^\d{6}$/.test(code)) return;
+    const run = async () => {
+      setRedeeming(true);
+      try {
+        await redeemCode(code);
+      } catch (e) {
+        setCodeError(e instanceof Error ? e.message : String(e));
+      } finally {
+        setRedeeming(false);
+      }
+    };
+    void run();
+  }, [ready, redeemCode]);
   const [driverId, setDriverId] = useState("");
   const [tourId, setTourId] = useState<string | null>(null);
   const isDriver = principal?.role === "driver";
@@ -679,7 +849,7 @@ export function DriverApp() {
         <div className="min-w-0 flex-1">
           <p className="text-[11px] text-fg-subtle">Fahrer-App</p>
           <h1 className="truncate text-base font-semibold text-fg">
-            {res.data?.driver.name ?? principal?.name ?? "…"}
+            {res.data?.driver.name ?? principal?.name ?? (ready ? "Nicht gekoppelt" : "…")}
           </h1>
         </div>
         {res.data?.meta.simulated && <SimulatedBadge />}
@@ -692,7 +862,7 @@ export function DriverApp() {
         {principal && (
           <button
             type="button"
-            onClick={logout}
+            onClick={() => logout("/fahrer-app")}
             aria-label="Abmelden"
             className="rounded-lg p-2 text-fg-subtle hover:bg-surface-2"
           >
@@ -701,20 +871,15 @@ export function DriverApp() {
         )}
       </header>
 
-      {!ready ? (
+      {!ready || redeeming ? (
         <p className="flex items-center gap-2 text-sm text-fg-subtle">
-          <Loader2 className="h-4 w-4 animate-spin" aria-hidden /> Sitzung wird geöffnet …
+          <Loader2 className="h-4 w-4 animate-spin" aria-hidden />{" "}
+          {redeeming ? "Gerät wird gekoppelt …" : "Sitzung wird geöffnet …"}
         </p>
       ) : error && !principal ? (
         <ErrorState message={error} onRetry={retry} />
       ) : !principal ? (
-        <p className="text-sm text-fg-muted">
-          Bitte{" "}
-          <Link href="/anmelden" className="text-accent-text underline">
-            anmelden
-          </Link>
-          .
-        </p>
+        <DriverStart initialError={codeError} />
       ) : !allowed ? (
         <EmptyState
           title="Kein Zugriff auf die Fahrer-App"

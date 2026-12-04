@@ -21,6 +21,8 @@ from datetime import datetime, timedelta
 
 from .config import TmsConfig
 from .domain import (
+    ACTIVE_TOUR_STATUSES,
+    RELEASED_STATUSES,
     LatLng,
     Location,
     Order,
@@ -624,6 +626,16 @@ def take_over(tour: Tour, at: datetime, config: TmsConfig) -> None:
     live, _ = freeze(tour, at, config)
     if live.phase != "planned":
         tour.execution.started_at = tour.execution.started_at or tour.planned_start
+        # Gespeicherten Status an den simulierten Verlauf angleichen, damit Rückmeldungen
+        # an einer bereits laufenden (bzw. beendeten) Tour konsistent geprüft werden
+        if live.phase == "in_progress" and tour.status in RELEASED_STATUSES:
+            tour.status = TourStatus.IN_PROGRESS
+        elif live.phase == "completed" and tour.status in ACTIVE_TOUR_STATUSES:
+            tour.status = TourStatus.COMPLETED
+            done = [s.actual_departure or s.actual_arrival for s in tour.stops]
+            tour.execution.completed_at = max((d for d in done if d), default=at)
+        elif live.phase == "aborted" and tour.status in ACTIVE_TOUR_STATUSES:
+            tour.status = TourStatus.ABORTED
     tour.execution.mode = "reported"
     tour.execution.resume = None
 

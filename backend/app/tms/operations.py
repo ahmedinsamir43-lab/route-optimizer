@@ -3,6 +3,7 @@ Benutzer und Einstellungen."""
 
 from __future__ import annotations
 
+import secrets
 from datetime import datetime, timedelta
 
 from ..timeplan import LOCAL_TZ
@@ -375,6 +376,10 @@ def driver_incident(
 
 def driver_view(s: Snapshot, tour: Tour, live: TourLive) -> dict[str, object]:
     ds = s.dataset
+    if tour.execution.mode == "simulated" and live.phase != "planned":
+        # Demo: simulierten Fortschritt anzeigen (nur Darstellung, gespeichert wird nichts)
+        tour = tour.model_copy(deep=True)
+        take_over(tour, s.now, s.config)
     by_seq = {x.sequence: x for x in live.stops}
     stops = []
     for k, st in enumerate(tour.stops):
@@ -654,3 +659,37 @@ def user_view(u: User) -> dict[str, object]:
 
 def recent(at: datetime, minutes: float, now: datetime) -> bool:
     return now - at <= timedelta(minutes=minutes)
+
+
+def device_user_for_driver(s: Snapshot, driver_id: str) -> User:
+    """Aktives Fahrerkonto zum Fahrer; fehlt es, wird ein Gerätekonto ohne bekanntes Passwort
+    angelegt (Anmeldung nur über Kopplungscode, bis ein Administrator ein Passwort setzt)."""
+    ds = s.dataset
+    driver = _get(ds.drivers, driver_id, "Fahrer")
+    if not driver.active:
+        raise TmsError("Fahrer ist deaktiviert", 409)
+    existing = [u for u in ds.users.values() if u.role == Role.DRIVER and u.driver_id == driver_id]
+    active = next((u for u in existing if u.active), None)
+    if active is not None:
+        return active
+    if existing:
+        raise TmsError("Das Benutzerkonto dieses Fahrers ist deaktiviert", 409)
+    uid = f"U-{ds.next_number('user'):03d}"
+    while uid in ds.users:
+        uid = f"U-{ds.next_number('user'):03d}"
+    email = f"{driver_id.lower()}@fahrer.geraet"
+    while any(u.email == email for u in ds.users.values()):
+        email = f"{driver_id.lower()}-{secrets.token_hex(2)}@fahrer.geraet"
+    user = User(
+        id=uid,
+        email=email,
+        name=driver.name,
+        role=Role.DRIVER,
+        password_hash=hash_password(secrets.token_urlsafe(32)),
+        driver_id=driver_id,
+        active=True,
+        created_at=s.now,
+    )
+    ds.users[uid] = user
+    s.mark("users", user)
+    return user

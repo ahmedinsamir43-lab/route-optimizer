@@ -10,9 +10,12 @@
 
 from __future__ import annotations
 
+import secrets
+import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request
@@ -65,6 +68,8 @@ from .schemas import (
     MaintenanceIn,
     OrderIn,
     OrderStatusIn,
+    PairIn,
+    PairRedeemIn,
     PasswordChangeIn,
     PositionIn,
     ReasonIn,
@@ -292,6 +297,107 @@ def change_password(body: PasswordChangeIn, ctx: AnyUser) -> dict[str, bool]:
         user.password_hash = hash_password(body.new)
         s.mark("users", user)
     return {"ok": True}
+
+
+# =========================================================================== Gerätekopplung
+#
+# Die Disposition erzeugt für einen Fahrer einen sechsstelligen Kopplungscode (auch als
+# QR-Code). Das Fahrergerät löst ihn einmalig ein und erhält eine Fahrersitzung im selben
+# Arbeitsbereich – in der Demo dieselbe Sandbox wie die Disposition. Codes liegen nur im
+# Arbeitsspeicher (eine Backend-Instanz), gelten 10 Minuten und nur einmal.
+
+PAIR_TTL_S = 600
+
+
+@dataclass
+class _Pairing:
+    workspace: str
+    sid: str | None
+    driver_id: str
+    user_id: str | None
+    expires: float
+
+
+_pairings: dict[str, _Pairing] = {}
+_pair_lock = threading.Lock()
+
+
+def _purge_pairings(now: float) -> None:
+    for code in [c for c, p in _pairings.items() if p.expires <= now]:
+        del _pairings[code]
+
+
+@router.post("/auth/pair", status_code=201)
+def pair_create(body: PairIn, ctx: Dispatch) -> dict[str, object]:
+    p = ctx.principal
+    with ctx.ws.change(ctx.actor, "pair_device", "driver", body.driver_id) as s:
+        driver = s.dataset.drivers.get(body.driver_id)
+        if driver is None:
+            raise TmsError("Fahrer nicht gefunden", 404)
+        if not driver.active:
+            raise TmsError("Fahrer ist deaktiviert", 409)
+        user_id = None
+        if p.workspace == "live":
+            user_id = ops.device_user_for_driver(s, body.driver_id).id
+        name = driver.name
+    now = time.time()
+    with _pair_lock:
+        _purge_pairings(now)
+        if len(_pairings) > 500:
+            raise HTTPException(status_code=429, detail="Zu viele offene Kopplungscodes")
+        code = f"{secrets.randbelow(1_000_000):06d}"
+        while code in _pairings:
+            code = f"{secrets.randbelow(1_000_000):06d}"
+        _pairings[code] = _Pairing(p.workspace, p.sid, body.driver_id, user_id, now + PAIR_TTL_S)
+    return {
+        "code": code,
+        "expires_at": (datetime.now(LOCAL_TZ) + timedelta(seconds=PAIR_TTL_S)).isoformat(),
+        "ttl_seconds": PAIR_TTL_S,
+        "driver": {"id": body.driver_id, "name": name},
+        "path": f"/fahrer-app?code={code}",
+    }
+
+
+@router.post("/auth/pair/redeem")
+def pair_redeem(
+    body: PairRedeemIn, request: Request, runtime: Annotated[Runtime, Depends(get_runtime)]
+) -> dict[str, object]:
+    login_limiter.check(client_ip(request), per_minute=8, per_day=0)
+    now = time.time()
+    with _pair_lock:
+        _purge_pairings(now)
+        pairing = _pairings.pop(body.code, None)
+    if pairing is None:
+        raise HTTPException(status_code=401, detail="Kopplungscode ist ungültig oder abgelaufen")
+    if pairing.workspace == "demo":
+        sid, ws, _ = runtime.demo.sandbox(pairing.sid)
+        driver = ws.dataset.drivers.get(pairing.driver_id)
+        if driver is None:
+            raise HTTPException(status_code=409, detail="Fahrer nicht mehr vorhanden")
+        p = Principal(
+            workspace="demo",
+            role=Role.DRIVER,
+            name=f"{driver.name} (Demo)",
+            driver_id=driver.id,
+            sid=sid,
+        )
+        return _session(p)
+    ws = runtime.live.workspace()
+    actor = Actor(user="Gerätekopplung", role="driver")
+    with ws.change(actor, "device_login", "user", pairing.user_id) as s:
+        user = s.dataset.users.get(pairing.user_id or "")
+        if user is None or not user.active or user.role != Role.DRIVER:
+            raise TmsError("Fahrerkonto ist nicht (mehr) aktiv", 409)
+        user.last_login = datetime.now(LOCAL_TZ)
+        s.mark("users", user)
+    p = Principal(
+        workspace="live",
+        role=Role.DRIVER,
+        name=user.name,
+        user_id=user.id,
+        driver_id=user.driver_id,
+    )
+    return _session(p)
 
 
 # =========================================================================== Lesen

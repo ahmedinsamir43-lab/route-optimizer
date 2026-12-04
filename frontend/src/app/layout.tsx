@@ -10,6 +10,9 @@ export const metadata: Metadata = {
   title: { default: "Transport Management", template: "%s · Transport Management" },
   description:
     "Disponenten-Plattform: Tourenplanung und -optimierung, Live-Überwachung, Kosten und Kennzahlen",
+  applicationName: "TMS Demo",
+  appleWebApp: { capable: true, title: "TMS Demo", statusBarStyle: "black-translucent" },
+  icons: { apple: "/icons/apple-touch-icon.png" },
 };
 
 export const viewport: Viewport = {

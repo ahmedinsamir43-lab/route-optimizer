@@ -230,6 +230,14 @@ class DemoLoginIn(Strict):
     driver_id: str | None = None
 
 
+class PairIn(Strict):
+    driver_id: str = Field(min_length=1, max_length=32)
+
+
+class PairRedeemIn(Strict):
+    code: str = Field(pattern=r"^\d{6}$")
+
+
 class PasswordChangeIn(Strict):
     current: str = Field(max_length=200)
     new: str = Field(min_length=10, max_length=200)

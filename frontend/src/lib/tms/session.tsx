@@ -51,8 +51,11 @@ interface SessionApi {
   error: string | null;
   can: (permission: Permission) => boolean;
   loginDemo: (role: Role, driverId?: string) => Promise<Principal>;
+  /** Kopplungscode der Disposition einlösen (Fahrergerät). */
+  redeemCode: (code: string) => Promise<Principal>;
   loginLive: (email: string, password: string) => Promise<Principal>;
-  logout: () => void;
+  /** Abmelden; Ziel standardmäßig die Anmeldeseite. */
+  logout: (to?: string) => void;
   retry: () => void;
 }
 
@@ -79,7 +82,7 @@ function write(key: string, value: unknown) {
 }
 
 /** Öffentliche Seiten ohne automatische Demo-Anmeldung. */
-const PUBLIC = ["/anmelden"];
+const PUBLIC = ["/anmelden", "/fahrer-app"];
 
 /**
  * Sitzung: Demo (ohne Passwort, eigene Sandbox) oder Betrieb (E-Mail und Passwort).
@@ -126,10 +129,23 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
     [apply],
   );
 
-  const logout = useCallback(() => {
-    apply(null);
-    router.push("/anmelden");
-  }, [apply, router]);
+  const redeemCode = useCallback(
+    async (code: string) => {
+      const res = await api<Stored>("POST", "auth/pair/redeem", { code });
+      apply(res);
+      setError(null);
+      return res.principal;
+    },
+    [apply],
+  );
+
+  const logout = useCallback(
+    (to = "/anmelden") => {
+      apply(null);
+      router.push(to);
+    },
+    [apply, router],
+  );
 
   // Start: gespeicherte Sitzung prüfen bzw. Demo-Sitzung eröffnen
   useEffect(() => {
@@ -194,10 +210,11 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
       can: (p) => session?.principal.permissions.includes(p) ?? false,
       loginDemo,
       loginLive,
+      redeemCode,
       logout,
       retry: () => setAttempt((a) => a + 1),
     }),
-    [session, ready, error, loginDemo, loginLive, logout],
+    [session, ready, error, loginDemo, loginLive, redeemCode, logout],
   );
 
   return <SessionContext.Provider value={value}>{children}</SessionContext.Provider>;

@@ -1,0 +1,10 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">TMS Fahrer</string>
+    <string name="title_activity_main">TMS Fahrer</string>
+    <string name="package_name">de.tmsdemo.fahrer</string>
+    <string name="custom_url_scheme">de.tmsdemo.fahrer</string>
+    <string name="capacitor_background_geolocation_notification_channel_name">Standortübertragung während der Tour</string>
+    <string name="capacitor_background_geolocation_notification_icon">mipmap/ic_launcher_foreground</string>
+    <string name="capacitor_background_geolocation_notification_color">#3B82F6</string>
+</resources>

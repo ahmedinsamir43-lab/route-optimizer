@@ -234,6 +234,12 @@ gcloud secrets versions access latest --secret=tms-admin-password
   Danach das Passwort im Profilmenü ändern und unter *Einstellungen → Benutzer* weitere Konten anlegen (Disponent, Controlling, Fahrer mit Zuordnung zu einem Fahrerdatensatz, Lesezugriff).
 - **Fahrer** melden sich mit ihrem Konto an und gelangen direkt in die Fahrer-App (`/fahrer-app`, für Smartphones ausgelegt).
 
+### 4.5 Fahrergeräte koppeln und Android-App
+
+- **Kopplung:** Unter *Fahrer → Fahrergerät koppeln* (auch Schnellzugriff im Dashboard) erzeugt die Disposition für einen Fahrer einen sechsstelligen Code mit QR-Code (10 Minuten gültig, einmalig verwendbar, gegen Durchprobieren begrenzt). Der Fahrer gibt ihn in der Fahrer-App ein oder scannt den QR-Code. In der **Demo** arbeitet das Handy danach in derselben Sandbox wie die Disposition: Tourstart, Zustellungen, Positionen und Meldungen erscheinen sofort in Disposition, Live-Karte und Control Tower. Im **Betrieb** wird für den Fahrer bei Bedarf ein Gerätekonto ohne Passwort angelegt; die Kopplung wird protokolliert.
+- **Android-App** (`android-app/`, Capacitor): lädt die Fahrer-App der Webapp, überträgt den Standort während der Tour auch bei gesperrtem Bildschirm (Vordergrunddienst mit Benachrichtigung) und wird von GitHub Actions als APK gebaut (Workflow *Android-App*, Artefakt `tms-fahrer-apk`). Details: [android-app/README.md](android-app/README.md).
+- **Ohne App:** Die Webapp ist als PWA installierbar (Chrome → *App installieren*); im Browser wird der Standort nur bei geöffneter App übertragen.
+
 Rechtlicher Hinweis: Lenkzeitangaben sind Schätzungen; maßgeblich ist der Fahrtenschreiber. Vor dem Produktiveinsatz mit Standortdaten von Beschäftigten sind Datenschutz (DSGVO, BDSG) und Mitbestimmung (§ 87 Abs. 1 Nr. 6 BetrVG) zu prüfen **[rechtliche Prüfung erforderlich]**.
 
 ## 5. Oberfläche

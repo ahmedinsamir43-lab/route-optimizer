@@ -1,0 +1,57 @@
+name: Android-App
+
+# Baut die Fahrer-App als APK (Debug-Signatur, zum direkten Installieren ohne Play Store).
+# Ergebnis: Artefakt „tms-fahrer-apk“ im jeweiligen Workflow-Lauf (Aufbewahrung 30 Tage).
+on:
+  push:
+    paths:
+      - "android-app/**"
+      - ".github/workflows/android.yml"
+  workflow_dispatch:
+    inputs:
+      app_url:
+        description: "Adresse der Webapp (leer = Standard aus capacitor.config.ts)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # Optional: gleichbleibender Signaturschlüssel (Base64 einer debug.keystore), damit neue
+      # Versionen ohne Deinstallation installiert werden können. Ohne Secret: neuer Schlüssel je Lauf.
+      KEYSTORE_B64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_B64 }}
+      TMS_APP_URL: ${{ inputs.app_url }}
+    defaults:
+      run:
+        working-directory: android-app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: android-app/package-lock.json
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - run: npm ci
+      - name: Signaturschlüssel übernehmen (optional)
+        if: env.KEYSTORE_B64 != ''
+        run: mkdir -p ~/.android && printf '%s' "$KEYSTORE_B64" | base64 -d > ~/.android/debug.keystore
+      - name: Capacitor synchronisieren
+        run: npx cap sync android
+      - name: APK bauen
+        working-directory: android-app/android
+        run: ./gradlew assembleDebug --no-daemon --stacktrace
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tms-fahrer-apk
+          path: android-app/android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 30
+          if-no-files-found: error

@@ -7,6 +7,7 @@ import {
   PlusCircle,
   Route as RouteIcon,
   Siren as UserPlus,
+  Smartphone,
   type LucideIcon,
 } from "lucide-react";
 import Link from "next/link";
@@ -56,6 +57,12 @@ export function QuickActions({
       icon: CalendarRange,
       href: "/disposition",
       hint: "Disposition: Gantt, Tourbildung, automatische Planung",
+    },
+    {
+      label: "Fahrergerät koppeln",
+      icon: Smartphone,
+      href: "/fahrer?koppeln=1",
+      hint: "Fahrer-App per QR-Code mit dieser Disposition verbinden",
     },
     {
       label: "Bericht exportieren",
