@@ -1,4 +1,6 @@
-# Routenoptimierung
+# Routenoptimierung und Transportmanagement
+
+> **Neu: Transport- und Flottenmanagement (Phase 1).** Die Webapp ist um eine Disponentenplattform mit Dashboard, Live-Karte, Tourenliste, Ereigniserkennung, Fahrerübersicht und Finanzauswertung erweitert. Der Routenoptimierer bleibt unverändert und liegt jetzt unter **Tourenplanung & Optimierung** (`/tourenplanung`). Das Dashboard (`/`) zeigt einen simulierten Betriebstag mit fiktiven Daten (5 Depots, 40 Fahrzeuge, 40 Fahrer, 100 Aufträge). Es ruft keine kostenpflichtigen Dienste auf. Architektur und Kennzahlendefinitionen stehen in [ARCHITECTURE.md](ARCHITECTURE.md), die Roadmap der Phasen 2–6 in [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md).
 
 Webapp zur Optimierung der Besuchsreihenfolge einer Tour nach **Fahrzeit**, **Fahrstrecke** oder **Gesamtkosten** (Kraftstoff- und Personalkosten). Die Gegenüberstellung mit der eingegebenen Reihenfolge weist die Ersparnis aus. Die Distanz- und Fahrzeitmatrix sowie die Detailrouten stammen aus der Google Maps Routes API; die Reihenfolge berechnet Google OR-Tools.
 
@@ -19,11 +21,14 @@ Webapp zur Optimierung der Besuchsreihenfolge einer Tour nach **Fahrzeit**, **Fa
 │   │   ├── service.py      Ablauf: Matrix → Vorher-Berechnung → Optimierung → Detailrouten
 │   │   ├── security.py     Zugangspasswort und Ratenbegrenzung
 │   │   ├── polyline.py     Dekodierung von Encoded Polylines
-│   │   └── maps_links.py   Google-Maps-Links für das Smartphone
+│   │   ├── maps_links.py   Google-Maps-Links für das Smartphone
+│   │   └── tms/            Transportmanagement: Domänenmodell, Demodaten, Live-Auswertung,
+│   │                       Kennzahlen, Finanzen, Ereignisse, API /api/tms/*
 │   └── tests/              pytest (Formeln, Solver, API mit Mock, Sicherheit)
 └── frontend/               Next.js (output: standalone, Dockerfile)
     └── src/
-        ├── app/            Seite, Layout, Design-Tokens, Proxy /api/[...path]
+        ├── app/            Layout, Design-Tokens, Proxy /api/[...path];
+        │                   (platform)/: Dashboard, Tourenplanung, Live-Karte, Modulplatzhalter
         ├── components/     Dashboard, Stoppliste (Drag & Drop), Autovervollständigung,
         │                   Kostenparameter, Moduswahl, Ergebniskarten,
         │                   Google-Karte, OpenStreetMap-Ersatzkarte, Themenumschalter
@@ -210,6 +215,9 @@ Standardmäßig ist die Webapp **öffentlich ohne Passwort** nutzbar, etwa für 
 - **Schlüssel:** Im Kostenlos-Modus gibt es keinen Browserschlüssel; der Serverschlüssel liegt im Secret Manager, ist auf Routes API und Places API beschränkt und verlässt das Backend nicht.
 
 ## 5. Oberfläche
+
+- **Plattform:** einklappbare Seitenleiste mit 12 Modulen. Noch nicht umgesetzte Module zeigen ihre Phase und den geplanten Funktionsumfang, aber keine Platzhalterdaten. Die Kopfleiste enthält globale Suche, Ereigniszentrale, Simulationsuhr, Systemstatus und Themenumschalter.
+- **Dashboard:** 13 berechnete Kennzahlen (ein- und ausblendbar, mit Formel und 14-Tage-Verlauf), Live-Karte, Ereignisse mit Empfehlungen, Tourentabelle (Filter, Sortierung, Suche, CSV-Export) mit Detailansicht, Fahrerübersicht und Finanzen nach Zeitraum. „Im Routenoptimierer öffnen“ übergibt eine Tour an den Optimierer, ohne automatisch eine Berechnung auszulösen.
 
 - **Dunkles Design** als Standard; der Umschalter oben rechts wechselt zum hellen Design, die Wahl bleibt im Browser gespeichert. Ein Inline-Skript setzt das Thema vor dem ersten Rendern, sodass beim Laden kein Wechsel sichtbar wird. Die Google-Karte folgt dem Thema (`colorScheme`).
 - **Karte:** optimierte Hauptroute (blau), im erweiterten Modus zusätzlich spritsparende bzw. alternative Route (grün gestrichelt), nummerierte Stopps (Start grün, Ziel rot). Im Kostenlos-Modus, ohne gültigen Browserschlüssel und bei Ablehnung durch Google (`gm_authFailure`) zeigt die App die Routen auf **OpenStreetMap** (Leaflet, Kacheln von tile.openstreetmap.org gemäß deren Nutzungsrichtlinie). Für einen stark frequentierten Betrieb ist ein eigener Kachelanbieter vorzusehen.

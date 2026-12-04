@@ -1,6 +1,6 @@
 """Kennzahlen (KPIs) und Finanzauswertung – ausschließlich aus den Datensätzen berechnet.
 
-Definitionen (Formeln auch in docs/ARCHITECTURE.md, Abschnitt „Kennzahlen“):
+Definitionen (Formeln auch in ARCHITECTURE.md, Abschnitt 6 „Kennzahlen“):
 
 - Termintreue (OTD) = pünktliche Zustellungen / Zustellungen im Zeitraum * 100;
   pünktlich: Ankunft spätestens am Ende des harten Lieferzeitfensters.

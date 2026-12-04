@@ -7,6 +7,8 @@ import type { NextRequest } from "next/server";
  * Cloud Run läuft. Weitergereicht werden nur Inhaltstyp, Zugangspasswort und Client-IP.
  */
 const ALLOWED = new Set(["health", "optimize", "auth/check", "places/autocomplete"]);
+/** Lesende TMS-Schnittstellen (Präfix tms/); nur Pfadzeichen ohne Sonderzeichen. */
+const TMS_PATH = /^tms\/[A-Za-z0-9_\-/]+$/;
 const TIMEOUT_MS = 90_000;
 
 function backendUrl(): string {
@@ -15,7 +17,7 @@ function backendUrl(): string {
 
 async function proxy(request: NextRequest, method: "GET" | "POST"): Promise<Response> {
   const path = request.nextUrl.pathname.replace(/^\/api\//, "");
-  if (!ALLOWED.has(path)) {
+  if (!ALLOWED.has(path) && !(method === "GET" && TMS_PATH.test(path) && !path.includes(".."))) {
     return Response.json({ detail: "Nicht gefunden" }, { status: 404 });
   }
 
@@ -28,7 +30,8 @@ async function proxy(request: NextRequest, method: "GET" | "POST"): Promise<Resp
   if (forwarded) headers.set("X-Forwarded-For", forwarded);
 
   try {
-    const response = await fetch(`${backendUrl()}/api/${path}`, {
+    const query = request.nextUrl.search;
+    const response = await fetch(`${backendUrl()}/api/${path}${query}`, {
       method,
       headers,
       body: method === "POST" ? await request.text() : undefined,

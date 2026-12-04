@@ -1,11 +1,13 @@
 "use client";
 
 import { APIProvider } from "@vis.gl/react-google-maps";
+import { useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { AccessContext } from "@/lib/access";
 import { checkPassword, fetchHealth, optimizeRoute, type Health } from "@/lib/api";
 import { formatDuration, formatInt, formatKm, formatLiters } from "@/lib/format";
+import { usePrefill, type OptimizerPrefill } from "@/lib/tms/prefill";
 import type {
   CostSettings,
   OptimizationMode,
@@ -109,6 +111,18 @@ interface ContentProps {
   password: string;
   onPasswordChange: (value: string) => void;
   onUsageChanged: () => void;
+  /** Aus dem TMS übernommene Tour (Stopps, Standzeiten, Zeitfenster, Startzeit) */
+  prefill?: OptimizerPrefill | null;
+}
+
+function stopsFromPrefill(prefill: OptimizerPrefill): StopInput[] {
+  return prefill.stops.map((s, i) => ({
+    id: `p${i + 1}`,
+    address: s.address,
+    serviceMinutes: s.serviceMinutes,
+    windowStart: s.windowStart,
+    windowEnd: s.windowEnd,
+  }));
 }
 
 const USAGE_LABELS: Record<string, string> = {
@@ -181,8 +195,11 @@ function DashboardContent({
   password,
   onPasswordChange,
   onUsageChanged,
+  prefill,
 }: ContentProps) {
-  const [stops, setStops] = useState<StopInput[]>(INITIAL_STOPS);
+  const [stops, setStops] = useState<StopInput[]>(() =>
+    prefill ? stopsFromPrefill(prefill) : INITIAL_STOPS,
+  );
   const [roundTrip, setRoundTrip] = useState(false);
   const [bulkService, setBulkService] = useState(DEFAULT_SERVICE);
   const [settings, setSettings] = useState<CostSettings>({
@@ -193,7 +210,7 @@ function DashboardContent({
   });
   const [mode, setMode] = useState<OptimizationMode>("TOTAL_COST");
   const [timeSettings, setTimeSettings] = useState<TimeSettings>({
-    startTime: "",
+    startTime: prefill?.startTime ?? "",
     breaksEnabled: true,
     maxShiftHours: 10,
     timeProfileEnabled: true,
@@ -204,7 +221,7 @@ function DashboardContent({
   const [error, setError] = useState<string | null>(null);
   const [passwordError, setPasswordError] = useState(false);
   const [googleMapFailed, setGoogleMapFailed] = useState(false);
-  const nextId = useRef(INITIAL_STOPS.length + 1);
+  const nextId = useRef((prefill?.stops.length ?? INITIAL_STOPS.length) + 1);
   const passwordRequired = health?.password_required ?? false;
   const maxStops = health?.max_stops ?? FALLBACK_MAX_STOPS;
   const googleMapEnabled = health?.cost_mode === "full" && Boolean(mapsApiKey);
@@ -291,9 +308,19 @@ function DashboardContent({
   const alt = result?.alternative_route;
 
   return (
-    <div className="mx-auto grid w-full max-w-[1600px] gap-4 p-4 lg:grid-cols-[minmax(380px,460px)_1fr]">
+    <div className="grid w-full gap-4 px-4 pb-8 sm:px-6 lg:grid-cols-[minmax(380px,460px)_1fr]">
       {/* Eingabebereich */}
       <form onSubmit={submit} className="flex flex-col gap-4" noValidate>
+        {prefill && (
+          <p
+            role="status"
+            className="rounded-xl border border-violet/40 bg-violet-soft px-3 py-2 text-xs text-fg-muted"
+          >
+            <strong className="text-fg">Tour {prefill.tourNumber}</strong> aus dem Dashboard
+            übernommen (Demodaten): Stopps, Standzeiten und Zeitfenster; Start am nächsten Termin
+            der geplanten Abfahrtszeit. Die Berechnung startet erst mit „Route optimieren“.
+          </p>
+        )}
         {passwordRequired && (
           <Panel>
             <label className="flex flex-col gap-1 text-xs text-fg-muted">
@@ -514,6 +541,8 @@ function DashboardContent({
 export function Dashboard({ mapsApiKey, mapId }: DashboardProps) {
   const [health, setHealth] = useState<Health | null>(null);
   const [password, setPassword] = useState("");
+  // Übergabe aus dem TMS (Tourenplanung?tour=<id>); ohne Parameter Standardeingabe
+  const prefill = usePrefill(useSearchParams().get("tour"));
 
   const refreshHealth = useCallback(() => {
     fetchHealth()
@@ -543,6 +572,8 @@ export function Dashboard({ mapsApiKey, mapId }: DashboardProps) {
   const content = (
     <AccessContext value={password}>
       <DashboardContent
+        key={prefill?.tourId ?? "default"}
+        prefill={prefill}
         mapsApiKey={mapsApiKey}
         mapId={mapId}
         health={health}

@@ -1,0 +1,87 @@
+/**
+ * Deutsche Texte der Plattform. Weitere Sprachen (z. B. en.ts) übernehmen dieselben Schlüssel;
+ * der Typ ``MessageKey`` stellt die Vollständigkeit sicher.
+ */
+export const de = {
+  "app.name": "Transport Management",
+  "app.tagline": "Disposition & Tourenplanung",
+
+  "nav.dashboard": "Dashboard",
+  "nav.planning": "Tourenplanung & Optimierung",
+  "nav.liveMap": "Live-Karte",
+  "nav.orders": "Auftragsmanagement",
+  "nav.dispatch": "Disposition",
+  "nav.drivers": "Fahrer",
+  "nav.fleet": "Fuhrpark",
+  "nav.controlTower": "Control Tower",
+  "nav.analytics": "Analytics & Statistik",
+  "nav.finance": "Kunden & Finanzen",
+  "nav.apiCosts": "API-Kostenmanagement",
+  "nav.settings": "Einstellungen",
+  "nav.collapse": "Seitenleiste einklappen",
+  "nav.expand": "Seitenleiste ausklappen",
+  "nav.soon": "Phase {phase}",
+
+  "top.search": "Suche nach Tour, Fahrer, Kennzeichen, Auftrag …",
+  "top.searchEmpty": "Keine Treffer",
+  "top.newOrder": "Neuer Auftrag",
+  "top.notifications": "Benachrichtigungen",
+  "top.noNotifications": "Keine offenen Ereignisse",
+  "top.systemStatus": "Systemstatus",
+  "top.profile": "Benutzerprofil",
+  "top.simTime": "Simulationszeit",
+  "top.demo": "Demodaten",
+
+  "status.tour.draft": "Entwurf",
+  "status.tour.released": "Freigegeben",
+  "status.tour.assigned": "Zugewiesen",
+  "status.tour.in_progress": "Unterwegs",
+  "status.tour.completed": "Abgeschlossen",
+  "status.tour.aborted": "Abgebrochen",
+  "status.tour.cancelled": "Storniert",
+
+  "status.live.planned": "Geplant",
+  "status.live.on_time": "Abgeschlossen",
+  "status.live.en_route": "Unterwegs",
+  "status.live.risk": "Verspätungsrisiko",
+  "status.live.critical": "Kritisch",
+  "status.live.no_signal": "Keine Verbindung",
+  "status.live.idle": "Inaktiv",
+
+  "status.driver.available": "Verfügbar",
+  "status.driver.driving": "Unterwegs",
+  "status.driver.loading": "Be-/Entladung",
+  "status.driver.break": "Pause",
+  "status.driver.unavailable": "Nicht verfügbar",
+  "status.driver.offline": "Offline",
+
+  "status.order.new": "Neu",
+  "status.order.open": "Offen",
+  "status.order.planned": "Eingeplant",
+  "status.order.assigned": "Zugewiesen",
+  "status.order.pickup": "In Abholung",
+  "status.order.in_transit": "Unterwegs",
+  "status.order.delivered": "Zugestellt",
+  "status.order.delayed": "Verspätet",
+  "status.order.cancelled": "Storniert",
+
+  "status.window.ok": "Im Zeitfenster",
+  "status.window.risk": "Knapp",
+  "status.window.late": "Verletzung",
+
+  "kpi.active_vehicles": "Aktive Fahrzeuge",
+  "kpi.available_drivers": "Verfügbare Fahrer",
+  "kpi.open_orders": "Offene Aufträge",
+  "kpi.active_tours": "Aktive Touren",
+  "kpi.due_today": "Heute fällig",
+  "kpi.overdue_orders": "Überfällige Aufträge",
+  "kpi.on_time_delivery": "Termintreue (OTD)",
+  "kpi.transport_cost": "Transportkosten heute",
+  "kpi.cost_per_km": "Kosten je km",
+  "kpi.utilization": "Fahrzeugauslastung",
+  "kpi.saved_km": "Eingesparte km",
+  "kpi.saved_cost": "Eingesparte Kosten",
+  "kpi.critical_tours": "Kritische Touren",
+} as const;
+
+export type MessageKey = keyof typeof de;
