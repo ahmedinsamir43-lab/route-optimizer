@@ -125,6 +125,7 @@ def tour_row(live: TourLive, ds: Dataset) -> dict[str, object]:
         "load_weight_kg": t.load_weight_kg,
         "window_violations_planned": t.window_violations_planned,
         "position_source": live.position_source,
+        "off_route_km": live.off_route_km,
         "service_date": t.service_date.isoformat(),
     }
 
@@ -192,6 +193,10 @@ def driver_rows(
     devices: DeviceRegistry | None = None,
 ) -> list[dict[str, object]]:
     grouped = _group(lives, "driver_id")
+    unread: dict[str, int] = {}
+    for m in ds.messages.values():
+        if m.sender == "driver" and m.read_at is None:
+            unread[m.driver_id] = unread.get(m.driver_id, 0) + 1
     rows = []
     for d in ds.drivers.values():
         tours_today = grouped.get(d.id, [])
@@ -235,6 +240,7 @@ def driver_rows(
                 "id": d.id,
                 "name": d.name,
                 "device": devices.view(d.id) if devices is not None else None,
+                "unread_messages": unread.get(d.id, 0),
                 "device_binding": (
                     {"paired_at": d.device.paired_at.isoformat(), "client": d.device.client}
                     if d.device is not None

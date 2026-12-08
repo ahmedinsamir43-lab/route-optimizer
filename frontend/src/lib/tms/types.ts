@@ -113,6 +113,8 @@ export interface TourRow {
   load_weight_kg: number;
   window_violations_planned: number;
   position_source: string;
+  /** Abstand der GPS-Position von der Planstrecke (km), nur bei gemeldeten Touren */
+  off_route_km?: number | null;
   service_date: string;
 }
 
@@ -190,6 +192,8 @@ export interface DriverRow {
   name: string;
   device?: DeviceInfo | null;
   device_binding?: DeviceBindingInfo | null;
+  /** ungelesene Nachrichten des Fahrers an die Disposition */
+  unread_messages?: number;
   depot_id: string;
   status: string;
   absence_reason: string | null;
@@ -663,4 +667,16 @@ export interface DutyStatus {
   }[];
   driver: { id: string; name: string };
   simulated: boolean;
+}
+
+/** Kurznachricht zwischen Disposition und Fahrer */
+export interface ChatMessage {
+  id: string;
+  driver_id: string;
+  tour_id: string | null;
+  sender: "dispatch" | "driver";
+  author: string;
+  text: string;
+  at: string;
+  read_at: string | null;
 }

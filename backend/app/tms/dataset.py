@@ -15,6 +15,7 @@ from .domain import (
     Depot,
     Driver,
     Incident,
+    Message,
     Order,
     Proposal,
     Tour,
@@ -40,6 +41,7 @@ class Dataset:
     proposals: dict[str, Proposal] = field(default_factory=dict)
     audit: list[AuditEntry] = field(default_factory=list)
     users: dict[str, User] = field(default_factory=dict)
+    messages: dict[str, Message] = field(default_factory=dict)
     counters: dict[str, int] = field(default_factory=dict)
     # Zwischenspeicher für Auswertungen vergangener Touren (Schlüssel: ID, Revision, Tag)
     eval_cache: dict = field(default_factory=dict, repr=False)  # type: ignore[type-arg]

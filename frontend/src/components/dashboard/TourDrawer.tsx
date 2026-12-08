@@ -1,9 +1,17 @@
 "use client";
 
-import { ExternalLink, MapPin, Route as RouteIcon } from "lucide-react";
+import {
+  AlertOctagon,
+  ExternalLink,
+  MapPin,
+  MessageSquare,
+  Route as RouteIcon,
+  Satellite,
+} from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 
+import { MessageDialog } from "@/components/tms/Messages";
 import { Drawer } from "@/components/ui/Overlay";
 import { TourActions } from "@/components/tms/TourActions";
 import { Pill, SimulatedBadge } from "@/components/ui/Pill";
@@ -48,6 +56,8 @@ export function TourDrawer({
   const [detail, setDetail] = useState<TourDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
+  const [allStops, setAllStops] = useState(false);
+  const [chat, setChat] = useState(false);
   const id = row?.id ?? null;
 
   useEffect(() => {
@@ -93,6 +103,7 @@ export function TourDrawer({
       subtitle={`${t.depot.name} · ${t.vehicle?.plate ?? "–"} (${t.vehicle?.type ?? "–"}) · ${t.driver?.name ?? "–"}`}
     >
       <div className="flex flex-col gap-5 p-5">
+        <LiveBox tour={t} onMessage={t.driver ? () => setChat(true) : undefined} />
         <div>
           <div className="mb-1.5 flex justify-between text-xs text-fg-subtle">
             <span>
@@ -136,52 +147,66 @@ export function TourDrawer({
         </p>
 
         <section>
-          <h3 className="mb-2 text-xs font-semibold tracking-wide text-fg-subtle uppercase">
-            Stopps
-          </h3>
+          <div className="mb-2 flex items-center gap-2">
+            <h3 className="text-xs font-semibold tracking-wide text-fg-subtle uppercase">
+              {allStops ? "Alle Stopps" : "Verbleibende Stopps"}
+            </h3>
+            <button
+              type="button"
+              onClick={() => setAllStops((v) => !v)}
+              className="ml-auto text-xs text-accent-text hover:underline"
+            >
+              {allStops ? "nur verbleibende" : `alle ${t.stops.length} anzeigen`}
+            </button>
+          </div>
+          {!allStops && t.stops.every((s) => s.state === "done") && (
+            <p className="text-xs text-fg-subtle">Alle Stopps erledigt.</p>
+          )}
           <ol className="relative flex flex-col gap-0 border-l border-line pl-4">
-            {t.stops.map((s) => (
-              <li key={s.sequence} className="relative pb-3">
-                <span
-                  className={`absolute top-1 -left-[21px] h-2.5 w-2.5 rounded-full border-2 ${
-                    s.state === "done"
-                      ? "border-good bg-good"
-                      : s.state === "current"
-                        ? "border-accent bg-accent"
-                        : s.state === "blocked"
-                          ? "border-bad bg-surface"
-                          : "border-line-strong bg-surface"
-                  }`}
-                  aria-hidden
-                />
-                <div className="flex flex-wrap items-baseline gap-x-2">
-                  <span className="text-[13px] font-medium text-fg">
-                    {s.kind === "delivery" ? `${s.sequence}. ${s.customer ?? s.name}` : s.name}
-                  </span>
-                  <span className="text-xs text-fg-subtle">{s.city}</span>
-                  {s.kind === "delivery" && s.window_state && (
-                    <Pill tone={windowTone(s.window_state)} dot={false} className="ml-auto">
-                      {statusLabel("window", s.window_state)}
-                    </Pill>
-                  )}
-                </div>
-                <p className="mt-0.5 text-xs text-fg-muted tabular-nums">
-                  Plan {fmt.clock(s.planned_arrival)}
-                  {s.arrival && (
-                    <>
-                      {" · "}
-                      {s.state === "open" ? "ETA" : "Ist"} {fmt.clock(s.arrival)}
-                    </>
-                  )}
-                  {s.window_start && s.window_end && (
-                    <>
-                      {" · "}Fenster {fmt.clock(s.window_start)}–{fmt.clock(s.window_end)}
-                    </>
-                  )}
-                  {s.order_number && <> · {s.order_number}</>}
-                </p>
-              </li>
-            ))}
+            {t.stops
+              .filter((s) => allStops || !["done"].includes(s.state))
+              .map((s) => (
+                <li key={s.sequence} className="relative pb-3">
+                  <span
+                    className={`absolute top-1 -left-[21px] h-2.5 w-2.5 rounded-full border-2 ${
+                      s.state === "done"
+                        ? "border-good bg-good"
+                        : s.state === "current"
+                          ? "border-accent bg-accent"
+                          : s.state === "blocked"
+                            ? "border-bad bg-surface"
+                            : "border-line-strong bg-surface"
+                    }`}
+                    aria-hidden
+                  />
+                  <div className="flex flex-wrap items-baseline gap-x-2">
+                    <span className="text-[13px] font-medium text-fg">
+                      {s.kind === "delivery" ? `${s.sequence}. ${s.customer ?? s.name}` : s.name}
+                    </span>
+                    <span className="text-xs text-fg-subtle">{s.city}</span>
+                    {s.kind === "delivery" && s.window_state && (
+                      <Pill tone={windowTone(s.window_state)} dot={false} className="ml-auto">
+                        {statusLabel("window", s.window_state)}
+                      </Pill>
+                    )}
+                  </div>
+                  <p className="mt-0.5 text-xs text-fg-muted tabular-nums">
+                    Plan {fmt.clock(s.planned_arrival)}
+                    {s.arrival && (
+                      <>
+                        {" · "}
+                        {s.state === "open" ? "ETA" : "Ist"} {fmt.clock(s.arrival)}
+                      </>
+                    )}
+                    {s.window_start && s.window_end && (
+                      <>
+                        {" · "}Fenster {fmt.clock(s.window_start)}–{fmt.clock(s.window_end)}
+                      </>
+                    )}
+                    {s.order_number && <> · {s.order_number}</>}
+                  </p>
+                </li>
+              ))}
           </ol>
           {d && d.breaks.length > 0 && (
             <p className="text-xs text-fg-subtle">
@@ -305,6 +330,82 @@ export function TourDrawer({
           </p>
         </section>
       </div>
+      <MessageDialog driver={chat && t.driver ? t.driver : null} onClose={() => setChat(false)} />
     </Drawer>
+  );
+}
+
+const EVENT_TEXT: Record<string, string> = {
+  off_route: "weit abseits der geplanten Route",
+  route_deviation: "Abweichung von der geplanten Route",
+  gps_lost: "kein aktuelles GPS-Signal",
+  breakdown: "Fahrzeugausfall",
+  unplanned_stop: "ungeplanter Halt",
+  not_started: "Tour nicht gestartet",
+};
+
+/** Live-Status: Position, Abweichung, nächster Stopp mit ETA, Kontakt. */
+function LiveBox({ tour: t, onMessage }: { tour: TourRow; onMessage?: () => void }) {
+  const next = t.next_stop;
+  const remaining = t.stops.filter((s) => s.kind === "delivery" && s.state !== "done").length;
+  const reasons = t.events.filter(
+    (e) => e in EVENT_TEXT && !(e === "route_deviation" && t.events.includes("off_route")),
+  );
+  const source =
+    t.position_source === "gps"
+      ? "GPS der Fahrer-App"
+      : t.position_source === "estimated"
+        ? "geschätzt (kein GPS)"
+        : "simuliert";
+  return (
+    <section
+      className={`flex flex-col gap-2 rounded-xl border p-3 ${
+        t.state === "critical" ? "border-bad/50 bg-bad-soft" : "border-line bg-surface-2/40"
+      }`}
+    >
+      {reasons.length > 0 && (
+        <p className="flex items-center gap-1.5 text-sm font-semibold text-bad-text">
+          <AlertOctagon className="h-4 w-4" aria-hidden />
+          {reasons.map((e) => EVENT_TEXT[e]).join(" · ")}
+          {t.off_route_km ? ` (${Math.round(t.off_route_km)} km)` : ""}
+        </p>
+      )}
+      <dl className="grid grid-cols-2 gap-x-3 gap-y-1 text-xs sm:grid-cols-4">
+        <div>
+          <dt className="text-fg-subtle">Nächster Stopp</dt>
+          <dd className="font-medium text-fg">{next ? next.city : "–"}</dd>
+        </div>
+        <div>
+          <dt className="text-fg-subtle">ETA nächster Stopp</dt>
+          <dd className="font-medium text-fg tabular-nums">{fmt.clock(next?.eta ?? null)}</dd>
+        </div>
+        <div>
+          <dt className="text-fg-subtle">ETA Tourende</dt>
+          <dd className="font-medium text-fg tabular-nums">
+            {t.status === "aborted" ? "offen" : fmt.clock(t.eta_end)}
+          </dd>
+        </div>
+        <div>
+          <dt className="text-fg-subtle">Offene Zustellungen</dt>
+          <dd className="font-medium text-fg tabular-nums">{remaining}</dd>
+        </div>
+      </dl>
+      <p className="flex items-center gap-1.5 text-[11px] text-fg-subtle">
+        <Satellite className="h-3.5 w-3.5" aria-hidden /> Position: {source} · letzte Meldung{" "}
+        {fmt.clock(t.last_update)}
+        {t.off_route_km !== null && t.off_route_km !== undefined && !reasons.length
+          ? ` · ${fmt.one(t.off_route_km)} km neben der Planstrecke`
+          : ""}
+      </p>
+      {onMessage && (
+        <button
+          type="button"
+          onClick={onMessage}
+          className="inline-flex items-center gap-1.5 self-start rounded-lg border border-line-strong bg-surface px-3 py-1.5 text-xs font-medium text-fg hover:bg-surface-2"
+        >
+          <MessageSquare className="h-3.5 w-3.5" aria-hidden /> Nachricht an {t.driver?.name}
+        </button>
+      )}
+    </section>
   );
 }

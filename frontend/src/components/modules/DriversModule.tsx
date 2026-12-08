@@ -1,6 +1,15 @@
 "use client";
 
-import { CalendarOff, Pencil, Plus, Smartphone, Trash2, Unlink, Users } from "lucide-react";
+import {
+  CalendarOff,
+  MessageSquare,
+  Pencil,
+  Plus,
+  Smartphone,
+  Trash2,
+  Unlink,
+  Users,
+} from "lucide-react";
 import { useSearchParams } from "next/navigation";
 import { useState } from "react";
 
@@ -20,6 +29,7 @@ import {
   Textarea,
 } from "@/components/ui/Form";
 import { DeviceBadge, DeviceDetails } from "@/components/tms/DeviceStatus";
+import { MessageDialog } from "@/components/tms/Messages";
 import { DutyPanel } from "@/components/tms/DutyPanel";
 import { Dialog, Drawer } from "@/components/ui/Overlay";
 import { Pill, SimulatedBadge } from "@/components/ui/Pill";
@@ -350,6 +360,7 @@ export function DriversModule() {
   const [absence, setAbsence] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [confirmUnpair, setConfirmUnpair] = useState(false);
+  const [chat, setChat] = useState<{ id: string; name: string } | null>(null);
   const { busy, run } = useAction();
   const list = drivers.data?.drivers ?? [];
   const meta = drivers.data?.meta;
@@ -458,7 +469,16 @@ export function DriversModule() {
                 {
                   key: "geraet",
                   label: "Gerät",
-                  render: (d) => <DeviceBadge device={d.device} binding={d.device_binding} />,
+                  render: (d) => (
+                    <span className="inline-flex items-center gap-1.5">
+                      <DeviceBadge device={d.device} binding={d.device_binding} />
+                      {(d.unread_messages ?? 0) > 0 && (
+                        <Pill tone="accent" title="Ungelesene Nachrichten des Fahrers">
+                          {d.unread_messages} neu
+                        </Pill>
+                      )}
+                    </span>
+                  ),
                 },
                 {
                   key: "tour",
@@ -569,15 +589,26 @@ export function DriversModule() {
               )}
             </section>
             {can("dispatch") && current.active && (
-              <Button
-                size="sm"
-                variant="primary"
-                icon={Smartphone}
-                className="self-start"
-                onClick={() => setPairFor(current.id)}
-              >
-                Fahrer-App koppeln (QR-Code)
-              </Button>
+              <div className="flex flex-wrap gap-2">
+                {!current.device_binding && (
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    icon={Smartphone}
+                    onClick={() => setPairFor(current.id)}
+                  >
+                    Fahrer-App koppeln (QR-Code)
+                  </Button>
+                )}
+                <Button
+                  size="sm"
+                  icon={MessageSquare}
+                  onClick={() => setChat({ id: current.id, name: current.name })}
+                >
+                  Nachricht senden
+                  {(current.unread_messages ?? 0) > 0 ? ` (${current.unread_messages} neu)` : ""}
+                </Button>
+              </div>
             )}
             {can("masterdata") && (
               <div className="flex flex-wrap gap-2">
@@ -690,6 +721,13 @@ export function DriversModule() {
           }}
         />
       )}
+      <MessageDialog
+        driver={chat}
+        onClose={() => {
+          setChat(null);
+          drivers.reload();
+        }}
+      />
       <ConfirmDialog
         open={confirmUnpair && current !== null}
         title={`Gerät von ${current?.name ?? ""} entkoppeln?`}

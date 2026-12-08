@@ -13,6 +13,7 @@ import {
   LogOut,
   Map as MapIcon,
   MapPin,
+  MessageSquare,
   Navigation,
   PackageCheck,
   PackageX,
@@ -29,6 +30,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ThemeToggle } from "@/components/ThemeToggle";
 import { DriverMap } from "@/components/tms/DriverMap";
 import { DutyPanel } from "@/components/tms/DutyPanel";
+import { MessageThread } from "@/components/tms/Messages";
 import { Button, Field, Input, Select, Textarea } from "@/components/ui/Form";
 import { Dialog } from "@/components/ui/Overlay";
 import { Pill, SimulatedBadge } from "@/components/ui/Pill";
@@ -62,7 +64,10 @@ const INCIDENT_KINDS = [
   { value: "other", label: "Sonstiges" },
 ];
 
+/** Übertragungstakt bei eingeschalteter Standortübertragung (Bildschirm an bzw. Android-App) */
 const POSITION_INTERVAL_MS = 30_000;
+/** kleinster Abstand zweier Sendungen (Toleranz für Timer-Ungenauigkeit) */
+const MIN_SEND_GAP_MS = 25_000;
 
 function haversine(a: [number, number], b: [number, number]) {
   const R = 6371;
@@ -144,7 +149,7 @@ function useTracking(tour: DriverTour | null, query: string, onSent: (msg: strin
         setFix({ at: new Date(now).toISOString(), accuracy: accuracy ?? null, source });
         setGpsError(null);
       }
-      if (now - lastSent.current < POSITION_INTERVAL_MS) return;
+      if (now - lastSent.current < MIN_SEND_GAP_MS) return;
       lastSent.current = now;
       const at = new Date(now).toISOString();
       queuePosition(
@@ -170,7 +175,8 @@ function useTracking(tour: DriverTour | null, query: string, onSent: (msg: strin
           backgroundMessage: "Nur während der Tour; Beenden über „Standortübertragung: Aus“.",
           requestPermissions: true,
           stale: false,
-          distanceFilter: 25,
+          // auch im Stillstand laufend Positionen liefern; gesendet wird höchstens alle 30 s
+          distanceFilter: 0,
         },
         (loc, err) => {
           if (err) {
@@ -205,6 +211,21 @@ function useTracking(tour: DriverTour | null, query: string, onSent: (msg: strin
     }
     if (mode === "device") {
       if (!("geolocation" in navigator)) return;
+      // watchPosition meldet nur bei Bewegung zuverlässig; zusätzlich alle 30 s aktiv abfragen,
+      // damit die Disposition auch im Stillstand eine aktuelle Position erhält
+      const poll = () =>
+        navigator.geolocation.getCurrentPosition(
+          (p) => handle(p.coords.latitude, p.coords.longitude, "driver_app", p.coords.accuracy),
+          () => undefined,
+          { enableHighAccuracy: true, maximumAge: 10_000, timeout: 20_000 },
+        );
+      const timer = window.setInterval(poll, POSITION_INTERVAL_MS);
+      const onVisible = () => {
+        if (document.visibilityState !== "visible") return;
+        lastSent.current = 0; // nach dem Entsperren sofort senden
+        poll();
+      };
+      document.addEventListener("visibilitychange", onVisible);
       const id = navigator.geolocation.watchPosition(
         (p) => handle(p.coords.latitude, p.coords.longitude, "driver_app", p.coords.accuracy),
         (err) => {
@@ -221,7 +242,11 @@ function useTracking(tour: DriverTour | null, query: string, onSent: (msg: strin
         },
         { enableHighAccuracy: true, maximumAge: 15_000, timeout: 30_000 },
       );
-      return () => navigator.geolocation.clearWatch(id);
+      return () => {
+        navigator.geolocation.clearWatch(id);
+        window.clearInterval(timer);
+        document.removeEventListener("visibilitychange", onVisible);
+      };
     }
     // Simulator: bewegt sich schrittweise auf den nächsten offenen Stopp zu
     const tick = () => {
@@ -913,8 +938,8 @@ function TourView({
               ? "Es werden keine Standortdaten übertragen."
               : tracking.mode === "device"
                 ? native
-                  ? "Standort wird während der Tour höchstens alle 30 s übertragen – auch bei gesperrtem Bildschirm (Benachrichtigung sichtbar). Ohne Netz werden Positionen gespeichert und nachgesendet."
-                  : "Standort wird nur während der Tour und nur bei geöffneter App höchstens alle 30 s übertragen. Für Übertragung bei gesperrtem Bildschirm die Android-App verwenden."
+                  ? "Standort wird während der Tour alle 30 s übertragen – auch bei gesperrtem Bildschirm (Benachrichtigung sichtbar). Ohne Netz werden Positionen gespeichert und nachgesendet."
+                  : "Standort wird während der Tour alle 30 s übertragen, solange die App geöffnet und der Bildschirm an ist. Für Übertragung bei gesperrtem Bildschirm die Android-App verwenden."
                 : "Simulierte Positionen auf dem Weg zum nächsten Stopp (als simuliert gekennzeichnet)."}
             {tracking.last && ` Zuletzt erfasst ${fmt.clock(tracking.last)}.`}
           </p>
@@ -1064,6 +1089,50 @@ function TourView({
 }
 
 /** Startbildschirm ohne Sitzung: Kopplungscode, Demo oder Anmeldung mit Benutzerkonto. */
+/**
+ * Nachrichten der Disposition: Abfrage alle 15 s, Hinweis bei ungelesenen Nachrichten
+ * (mit Vibration, sofern das Gerät sie unterstützt) und Verlauf im Dialog.
+ */
+function DriverMessages({ query }: { query: string }) {
+  const res = useResource<{ unread: number }>(`driver/messages${query}`, 15_000);
+  const unread = res.data?.unread ?? 0;
+  const [open, setOpen] = useState(false);
+  const seen = useRef(0);
+  useEffect(() => {
+    if (unread > seen.current && !open) navigator.vibrate?.([200, 100, 200]);
+    seen.current = unread;
+  }, [unread, open]);
+  const reload = res.reload;
+  const close = useCallback(() => {
+    setOpen(false);
+    reload();
+  }, [reload]);
+  return (
+    <>
+      {unread > 0 ? (
+        <button
+          type="button"
+          onClick={() => setOpen(true)}
+          className="flex items-center gap-3 rounded-2xl border border-accent bg-accent-soft px-4 py-3 text-left"
+        >
+          <MessageSquare className="h-5 w-5 shrink-0 text-accent-text" aria-hidden />
+          <span className="flex-1 text-sm font-semibold text-fg">
+            {unread === 1 ? "Neue Nachricht" : `${unread} neue Nachrichten`} der Disposition
+          </span>
+          <span className="text-xs text-accent-text">Öffnen</span>
+        </button>
+      ) : (
+        <Button size="sm" className="self-start" onClick={() => setOpen(true)}>
+          <MessageSquare className="h-4 w-4" aria-hidden /> Nachrichten an die Disposition
+        </Button>
+      )}
+      <Dialog open={open} onClose={close} title="Nachrichten · Disposition">
+        {open && <MessageThread mode="driver" query={query} />}
+      </Dialog>
+    </>
+  );
+}
+
 function DriverStart({ initialError }: { initialError?: string | null }) {
   const { loginDemo, redeemCode } = useSession();
   const [code, setCode] = useState("");
@@ -1322,6 +1391,7 @@ export function DriverApp() {
               )}
             </section>
           )}
+          {path && <DriverMessages query={query} />}
           {!path ? null : res.error && !res.data ? (
             <ErrorState message={res.error} onRetry={res.reload} />
           ) : !res.data ? (

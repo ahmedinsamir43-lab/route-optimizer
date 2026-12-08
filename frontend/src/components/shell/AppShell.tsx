@@ -1,5 +1,6 @@
 "use client";
 
+import { LiveAlerts } from "./LiveAlerts";
 import { Loader2, LogIn, Menu, Plus, ShieldAlert } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -164,6 +165,7 @@ function ShellLayout({ children }: { children: React.ReactNode }) {
           <main className="min-w-0 flex-1">{children}</main>
         </div>
       </div>
+      <LiveAlerts />
     </TmsDataProvider>
   );
 }

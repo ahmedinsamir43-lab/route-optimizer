@@ -158,6 +158,11 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
 
   const logout = useCallback(
     (to = "/anmelden") => {
+      const current = read<Stored>(KEY);
+      if (current?.via === "pair") {
+        // gekoppeltes Gerät: Kopplung freigeben, damit es mit einem anderen Fahrer koppeln kann
+        void api("POST", "driver/device/release", {}).catch(() => undefined);
+      }
       apply(null);
       router.push(to);
     },

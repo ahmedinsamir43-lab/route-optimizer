@@ -42,6 +42,7 @@ from .analytics import (
 from .auth import (
     PERMISSIONS,
     ROLE_LABELS,
+    TOKEN_TTL_S,
     Principal,
     check_password,
     hash_password,
@@ -71,6 +72,8 @@ from .schemas import (
     IncidentActionIn,
     LoginIn,
     MaintenanceIn,
+    MessageIn,
+    MessageReadIn,
     OrderIn,
     OrderStatusIn,
     PairIn,
@@ -238,9 +241,12 @@ def install(app: FastAPI) -> None:
 # =========================================================================== Anmeldung
 
 
+DEVICE_TOKEN_TTL_S = 7 * 24 * 3600  # gekoppelte Geräte: widerrufbar über die Kopplung
+
+
 def _session(p: Principal) -> dict[str, object]:
     return {
-        "token": issue_token(p),
+        "token": issue_token(p, DEVICE_TOKEN_TTL_S if p.device else TOKEN_TTL_S),
         "principal": _principal_view(p),
     }
 
@@ -459,6 +465,13 @@ def pair_status(code: str, ctx: Dispatch) -> dict[str, object]:
     return {"code": code, "status": "pending", "driver_id": pairing.driver_id}
 
 
+def _restore_pairing(code: str, pairing: _Pairing) -> None:
+    """Code bei abgewiesener Kopplung wieder gültig machen (bis zum ursprünglichen Ablauf)."""
+    with _pair_lock:
+        if pairing.expires > time.time():
+            _pairings.setdefault(code, pairing)
+
+
 def _mark_redeemed(code: str, pairing: _Pairing, client: str) -> None:
     with _pair_lock:
         _redeemed[code] = _Redeemed(pairing, datetime.now(LOCAL_TZ), client)
@@ -487,8 +500,12 @@ def pair_redeem(
         driver = ws.dataset.drivers.get(pairing.driver_id)
         if driver is None:
             raise HTTPException(status_code=409, detail="Fahrer nicht mehr vorhanden")
-        with ws.change(actor, "device_pair", "driver", driver.id) as s:
-            binding, moved = ops.bind_device(s, driver.id, device_id, client)
+        try:
+            with ws.change(actor, "device_pair", "driver", driver.id) as s:
+                binding, moved = ops.bind_device(s, driver.id, device_id, client)
+        except TmsError:
+            _restore_pairing(body.code, pairing)
+            raise
         _devices_paired(ws, driver.id, client, moved)
         _mark_redeemed(body.code, pairing, client)
         p = Principal(
@@ -507,11 +524,15 @@ def pair_redeem(
         user = s.dataset.users.get(pairing.user_id or "")
         if user is None or not user.active or user.role != Role.DRIVER:
             raise TmsError("Fahrerkonto ist nicht (mehr) aktiv", 409)
+        if user.driver_id and user.driver_id in s.dataset.drivers:
+            try:
+                binding, moved = ops.bind_device(s, user.driver_id, device_id, client)
+            except TmsError:
+                _restore_pairing(body.code, pairing)
+                raise
+            binding_id = binding.id
         user.last_login = datetime.now(LOCAL_TZ)
         s.mark("users", user)
-        if user.driver_id and user.driver_id in s.dataset.drivers:
-            binding, moved = ops.bind_device(s, user.driver_id, device_id, client)
-            binding_id = binding.id
     if user.driver_id:
         _devices_paired(ws, user.driver_id, client, moved)
     _mark_redeemed(body.code, pairing, client)
@@ -531,6 +552,100 @@ def _devices_paired(ws: Workspace, driver_id: str, client: str, moved: list[str]
     for other in moved:
         ws.devices.forget(other)
     ws.devices.seen(driver_id, client, paired=True)
+
+
+# =========================================================================== Nachrichten
+#
+# Kurznachrichten zwischen Disposition und Fahrer-App. Die App fragt den Verlauf regelmäßig
+# ab (kein Push-Dienst); ungelesene Nachrichten zeigt die Disposition je Fahrer an.
+
+
+@router.get("/messages")
+def messages_summary(ctx: Dispatch) -> dict[str, object]:
+    with _lock(ctx):
+        s = ctx.read()
+        return {"meta": _meta(s), "threads": ops.message_summary(s)}
+
+
+@router.get("/messages/{driver_id}")
+def messages_thread(driver_id: str, ctx: Dispatch) -> dict[str, object]:
+    with _lock(ctx):
+        s = ctx.read()
+        driver = s.dataset.drivers.get(driver_id)
+        if driver is None:
+            raise HTTPException(status_code=404, detail="Fahrer nicht gefunden")
+        return {
+            "meta": _meta(s),
+            "driver": {"id": driver.id, "name": driver.name},
+            "messages": [ops.message_view(m) for m in ops.thread(s, driver_id)],
+        }
+
+
+@router.post("/messages", status_code=201)
+def messages_send(body: MessageIn, ctx: Dispatch) -> dict[str, object]:
+    if not body.driver_id:
+        raise HTTPException(status_code=422, detail="Empfänger (Fahrer) fehlt")
+    with ctx.ws.change(ctx.actor, "message", "driver", body.driver_id) as s:
+        msg = ops.send_message(
+            s, body.driver_id, "dispatch", ctx.principal.name, body.text, body.tour_id
+        )
+    return {"message": ops.message_view(msg)}
+
+
+@router.post("/messages/read")
+def messages_read(body: MessageReadIn, ctx: Dispatch) -> dict[str, object]:
+    if not body.driver_id:
+        raise HTTPException(status_code=422, detail="Fahrer fehlt")
+    with ctx.ws.change(ctx.actor, "message_read", "driver", body.driver_id, audit=False) as s:
+        count = ops.mark_read(s, body.driver_id, "dispatch")
+    return {"read": count}
+
+
+@router.get("/driver/messages")
+def driver_messages(ctx: DriverApp, driver_id: str | None = None) -> dict[str, object]:
+    did = _duty_driver(ctx, driver_id)
+    with _lock(ctx):
+        s = ctx.read()
+        msgs = ops.thread(s, did)
+        return {
+            "meta": _meta(s),
+            "messages": [ops.message_view(m) for m in msgs],
+            "unread": sum(1 for m in msgs if m.sender == "dispatch" and m.read_at is None),
+        }
+
+
+@router.post("/driver/messages", status_code=201)
+def driver_message_send(
+    body: MessageIn, ctx: DriverApp, driver_id: str | None = None
+) -> dict[str, object]:
+    did = _duty_driver(ctx, driver_id)
+    with ctx.ws.change(ctx.actor, "message", "driver", did) as s:
+        driver = s.dataset.drivers.get(did)
+        author = driver.name if driver else ctx.principal.name
+        msg = ops.send_message(s, did, "driver", author, body.text, body.tour_id)
+    return {"message": ops.message_view(msg)}
+
+
+@router.post("/driver/messages/read")
+def driver_messages_read(ctx: DriverApp, driver_id: str | None = None) -> dict[str, object]:
+    did = _duty_driver(ctx, driver_id)
+    if ctx.principal.role != Role.DRIVER:
+        return {"read": 0}  # Vorschau der Disposition markiert nichts als gelesen
+    with ctx.ws.change(ctx.actor, "message_read", "driver", did, audit=False) as s:
+        count = ops.mark_read(s, did, "driver")
+    return {"read": count}
+
+
+@router.post("/driver/device/release")
+def driver_device_release(ctx: DriverApp) -> dict[str, object]:
+    """Abmeldung in der Fahrer-App: Kopplung dieses Geräts freigeben."""
+    p = ctx.principal
+    if p.role != Role.DRIVER or not p.device or not p.driver_id:
+        return {"released": False}
+    with ctx.ws.change(ctx.actor, "device_release", "driver", p.driver_id) as s:
+        ops.release_device(s, p.driver_id, p.device)
+    ctx.ws.devices.forget(p.driver_id)
+    return {"released": True}
 
 
 @router.post("/drivers/{driver_id}/device/unpair")

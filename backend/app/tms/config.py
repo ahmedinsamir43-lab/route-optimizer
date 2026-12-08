@@ -101,6 +101,11 @@ class TmsConfig:
     critical_delay_minutes: float = 30.0
     drive_time_warning_minutes: float = 45.0
     gps_stale_minutes: float = 10.0
+    # Abstand der GPS-Position von der (schematischen) Planstrecke; je Abschnitt gilt
+    # mindestens der jeweilige Anteil der Abschnittslänge, weil Straßen von der Luftlinie
+    # abweichen (Umwegfaktor ≈ 1,3) – Modellannahme, siehe ARCHITECTURE Abschnitt 7
+    off_route_warning_km: float = 10.0
+    off_route_critical_km: float = 25.0
     co2_kg_per_l_diesel: float = 2.65  # Tank-to-Wheel [Quelle erforderlich: DIN EN 16258]
     history_days: int = 35
     demo_seed: int = 20_260_101
@@ -139,6 +144,8 @@ EDITABLE_SETTINGS: dict[str, tuple[float, float]] = {
     "critical_delay_minutes": (2.0, 480.0),
     "drive_time_warning_minutes": (5.0, 120.0),
     "gps_stale_minutes": (1.0, 120.0),
+    "off_route_warning_km": (1.0, 200.0),
+    "off_route_critical_km": (2.0, 500.0),
     "co2_kg_per_l_diesel": (1.0, 4.0),
 }
 
@@ -170,4 +177,6 @@ def apply_settings(config: TmsConfig, values: dict[str, object]) -> TmsConfig:
     merged = replace(config, **overrides)
     if merged.risk_delay_minutes >= merged.critical_delay_minutes:
         raise ValueError("Die Risikoschwelle muss unter der kritischen Schwelle liegen")
+    if merged.off_route_warning_km >= merged.off_route_critical_km:
+        raise ValueError("Die Warnschwelle der Routenabweichung muss unter der kritischen liegen")
     return merged

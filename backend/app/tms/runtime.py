@@ -40,6 +40,7 @@ from .domain import (
     Depot,
     Driver,
     Incident,
+    Message,
     Order,
     Proposal,
     Tour,
@@ -167,6 +168,7 @@ COLLECTIONS: dict[str, type[BaseModel]] = {
     "proposals": Proposal,
     "users": User,
     "audit": AuditEntry,
+    "messages": Message,
 }
 Change = tuple[str, str, dict[str, Any] | None]  # (Sammlung, ID, Dokument oder None = löschen)
 
@@ -509,6 +511,7 @@ class LiveManager:
             proposals=items("proposals"),
             audit=audit,
             users=items("users"),
+            messages=items("messages"),
             counters=dict(meta.get("counters", {})),
         )
         ws = Workspace(

@@ -91,6 +91,7 @@ class TourLive:
     traveled_path: list[Point]
     events: list[str] = field(default_factory=list)
     position_source: str = "simulated"  # simulated | gps | estimated
+    off_route_km: float | None = None  # Abstand der GPS-Position von der Planstrecke
     since_break_minutes: float = 0.0
 
     @property
@@ -442,8 +443,10 @@ def evaluate(tour: Tour, at: datetime, config: TmsConfig) -> TourLive:
         st.window_state == "late" for st in stops
     ):
         state_ = LiveState.CRITICAL
-    elif current_delay >= config.risk_delay_minutes or any(
-        st.window_state == "risk" for st in stops
+    elif (
+        current_delay >= config.risk_delay_minutes
+        or any(st.window_state == "risk" for st in stops)
+        or "route_deviation" in events
     ):
         state_ = LiveState.RISK
     else:
@@ -509,8 +512,10 @@ def classify(
     delay: float,
     stops: list[StopState],
     config: TmsConfig,
+    events: list[str] | None = None,
 ) -> LiveState:
     """Ampelstatus nach denselben Regeln für simulierte und gemeldete Touren."""
+    events = events or []
     if phase == "planned":
         return LiveState.PLANNED
     if phase == "completed":
@@ -519,9 +524,17 @@ def classify(
         return LiveState.CRITICAL
     if not gps_ok:
         return LiveState.NO_SIGNAL
-    if delay >= config.critical_delay_minutes or any(s.window_state == "late" for s in stops):
+    if (
+        delay >= config.critical_delay_minutes
+        or any(s.window_state == "late" for s in stops)
+        or "off_route" in events
+    ):
         return LiveState.CRITICAL
-    if delay >= config.risk_delay_minutes or any(s.window_state == "risk" for s in stops):
+    if (
+        delay >= config.risk_delay_minutes
+        or any(s.window_state == "risk" for s in stops)
+        or "route_deviation" in events
+    ):
         return LiveState.RISK
     return LiveState.EN_ROUTE
 

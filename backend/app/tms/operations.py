@@ -21,6 +21,7 @@ from .domain import (
     DutyEntry,
     Incident,
     IncidentNote,
+    Message,
     OrderStatus,
     Role,
     Scenario,
@@ -867,6 +868,105 @@ def recent(at: datetime, minutes: float, now: datetime) -> bool:
     return now - at <= timedelta(minutes=minutes)
 
 
+# --------------------------------------------------------------------------- Nachrichten
+
+MAX_MESSAGES_PER_DRIVER = 200
+
+
+def _running_or_next_tour(s: Snapshot, driver_id: str) -> str | None:
+    tours = [
+        t
+        for t in s.dataset.tours.values()
+        if t.driver_id == driver_id
+        and (t.status in RELEASED_STATUSES or t.status == TourStatus.IN_PROGRESS)
+    ]
+    running = [t for t in tours if t.status == TourStatus.IN_PROGRESS]
+    pick = running or sorted(tours, key=lambda t: t.planned_start)
+    return pick[0].id if pick else None
+
+
+def send_message(
+    s: Snapshot, driver_id: str, sender: str, author: str, text: str, tour_id: str | None = None
+) -> Message:
+    ds = s.dataset
+    _get(ds.drivers, driver_id, "Fahrer")
+    text = text.strip()
+    if not text:
+        raise TmsError("Nachricht ist leer", 422)
+    if tour_id is not None:
+        tour = _get(ds.tours, tour_id, "Tour")
+        if tour.driver_id != driver_id:
+            raise TmsError("Tour gehört nicht zu diesem Fahrer", 422)
+    msg = Message(
+        id=f"M-{ds.next_number('message'):05d}",
+        driver_id=driver_id,
+        tour_id=tour_id or _running_or_next_tour(s, driver_id),
+        sender=sender,
+        author=author,
+        text=text,
+        at=s.now,
+    )
+    ds.messages[msg.id] = msg
+    s.mark("messages", msg)
+    thread = sorted(
+        (m for m in ds.messages.values() if m.driver_id == driver_id), key=lambda m: m.at
+    )
+    for old in thread[:-MAX_MESSAGES_PER_DRIVER]:
+        del ds.messages[old.id]
+        s.mark("messages", None, old.id)
+    return msg
+
+
+def thread(s: Snapshot, driver_id: str) -> list[Message]:
+    return sorted(
+        (m for m in s.dataset.messages.values() if m.driver_id == driver_id),
+        key=lambda m: (m.at, m.id),
+    )
+
+
+def mark_read(s: Snapshot, driver_id: str, reader: str) -> int:
+    """Nachrichten an ``reader`` (dispatch | driver) als gelesen markieren."""
+    count = 0
+    for m in s.dataset.messages.values():
+        if m.driver_id == driver_id and m.sender != reader and m.read_at is None:
+            m.read_at = s.now
+            s.mark("messages", m)
+            count += 1
+    return count
+
+
+def message_summary(s: Snapshot) -> list[dict[str, object]]:
+    """Je Fahrer: ungelesene Nachrichten an die Disposition und letzte Nachricht."""
+    out: dict[str, dict[str, object]] = {}
+    for m in sorted(s.dataset.messages.values(), key=lambda m: (m.at, m.id)):
+        driver = s.dataset.drivers.get(m.driver_id)
+        row = out.setdefault(
+            m.driver_id,
+            {
+                "driver_id": m.driver_id,
+                "driver_name": driver.name if driver else m.driver_id,
+                "unread": 0,
+            },
+        )
+        if m.sender == "driver" and m.read_at is None:
+            row["unread"] = int(row["unread"]) + 1  # type: ignore[call-overload]
+        row["last"] = message_view(m)
+    return sorted(out.values(), key=lambda r: str(r["last"]["at"]), reverse=True)  # type: ignore[index]
+
+
+def message_view(m: Message) -> dict[str, object]:
+    return {
+        "id": m.id,
+        "driver_id": m.driver_id,
+        "tour_id": m.tour_id,
+        "sender": m.sender,
+        "author": m.author,
+        "text": m.text,
+        "at": m.at.isoformat(),
+        "read_at": m.read_at.isoformat() if m.read_at else None,
+    }
+
+
 # --------------------------------------------------------------------------- Gerätebindung
 #
 # Ein Fahrergerät ist höchstens mit einem Fahrer gekoppelt und ein Fahrer höchstens mit
@@ -879,6 +979,7 @@ REVOCATION_TEXT = {
     "unpaired": "Die Disposition hat dieses Gerät vom Fahrer entkoppelt.",
     "replaced": "Der Fahrer wurde inzwischen mit einem anderen Gerät gekoppelt.",
     "moved": "Dieses Gerät wurde inzwischen mit einem anderen Fahrer gekoppelt.",
+    "released": "Das Gerät wurde in der Fahrer-App abgemeldet.",
 }
 
 
@@ -894,24 +995,49 @@ def _revoke(s: Snapshot, driver: Driver, reason: str) -> None:
 def bind_device(
     s: Snapshot, driver_id: str, device_id: str | None, client: str
 ) -> tuple[DeviceBinding, list[str]]:
-    """Gerät an den Fahrer koppeln; bisherige Kopplungen von Fahrer und Gerät enden.
+    """Gerät an den Fahrer koppeln (strikt 1:1).
 
-    Liefert die neue Kopplung und die Fahrer, von denen das Gerät abgezogen wurde.
+    Ein Gerät, das mit einem anderen Fahrer gekoppelt ist, und ein Fahrer, der mit einem
+    anderen Gerät gekoppelt ist, werden abgewiesen, bis die Disposition entkoppelt (bzw. der
+    Fahrer sich in der App abmeldet). Dasselbe Gerät darf sich erneut koppeln (z. B. nach
+    Ablauf der Sitzung); die bisherige Kopplung endet dann.
     """
     ds = s.dataset
     driver = _get(ds.drivers, driver_id, "Fahrer")
-    moved: list[str] = []
     if device_id:
-        for other in ds.drivers.values():
-            if other.id != driver_id and other.device and other.device.device_id == device_id:
-                _revoke(s, other, "moved")
-                moved.append(other.id)
+        other = next(
+            (
+                d
+                for d in ds.drivers.values()
+                if d.id != driver_id and d.device and d.device.device_id == device_id
+            ),
+            None,
+        )
+        if other is not None:
+            raise TmsError(
+                f"Dieses Gerät ist bereits mit {other.name} gekoppelt. Die Disposition muss es "
+                "zuerst entkoppeln (Fahrer → Gerät entkoppeln).",
+                409,
+            )
+    if driver.device is not None and (not device_id or driver.device.device_id != device_id):
+        raise TmsError(
+            f"{driver.name} ist bereits mit einem anderen Gerät gekoppelt. Bitte zuerst in der "
+            "Disposition entkoppeln.",
+            409,
+        )
     _revoke(s, driver, "replaced")
     driver.device = DeviceBinding(
         id=secrets.token_urlsafe(12), device_id=device_id, client=client, paired_at=s.now
     )
     s.mark("drivers", driver)
-    return driver.device, moved
+    return driver.device, []
+
+
+def release_device(s: Snapshot, driver_id: str, binding_id: str) -> None:
+    """Abmeldung in der Fahrer-App: eigene Kopplung freigeben."""
+    driver = _get(s.dataset.drivers, driver_id, "Fahrer")
+    if driver.device is not None and driver.device.id == binding_id:
+        _revoke(s, driver, "released")
 
 
 def unpair_device(s: Snapshot, driver_id: str) -> None:

@@ -136,6 +136,16 @@ def _binding(client: TestClient, hd: dict[str, str], did: str) -> dict | None:
     return next(d for d in rows if d["id"] == did)["device_binding"]
 
 
+def _redeem(client: TestClient, hd: dict[str, str], did: str, device: str):  # noqa: ANN202
+    code = client.post("/api/tms/auth/pair", headers=hd, json={"driver_id": did}).json()["code"]
+    r = client.post(
+        "/api/tms/auth/pair/redeem",
+        json={"code": code},
+        headers={"X-TMS-Client": "android-app", "X-TMS-Device": device},
+    )
+    return code, r
+
+
 def test_one_driver_per_device_and_unpair(client: TestClient, runtime: Runtime) -> None:
     hd = _demo(client)
     drivers = [d["id"] for d in client.get("/api/tms/drivers", headers=hd).json()["drivers"]]
@@ -146,36 +156,46 @@ def test_one_driver_per_device_and_unpair(client: TestClient, runtime: Runtime) 
     assert _tours(client, ha).status_code == 200
     assert _binding(client, hd, a)["client"] == "android"
 
-    # dasselbe Handy mit einem zweiten Fahrer koppeln: Kopplung mit Fahrer A endet
-    hb = _pair(client, hd, b, phone)
-    assert _tours(client, hb).status_code == 200
-    r = _tours(client, ha)
-    assert r.status_code == 401 and "anderen Fahrer" in r.json()["detail"]
-    assert r.headers["X-TMS-Reason"] == "device-unpaired"
-    assert (
-        _binding(client, hd, a) is None
-        and _device(client.get("/api/tms/drivers", headers=hd).json()["drivers"], a) is None
-    )
+    # dasselbe Handy mit einem zweiten Fahrer: abgewiesen, Code bleibt gültig
+    code, r = _redeem(client, hd, b, phone)
+    assert r.status_code == 409 and "bereits mit" in r.json()["detail"]
+    assert client.get(f"/api/tms/auth/pair/{code}", headers=hd).json()["status"] == "pending"
+    assert _tours(client, ha).status_code == 200 and _binding(client, hd, b) is None
 
-    # Fahrer B mit einem anderen Handy koppeln: das erste Handy verliert die Sitzung
-    hb2 = _pair(client, hd, b, "phone-" + secrets.token_hex(8))
-    r = _tours(client, hb)
-    assert r.status_code == 401 and "anderen Gerät" in r.json()["detail"]
-    assert _tours(client, hb2).status_code == 200
+    # Fahrer A mit einem anderen Handy: abgewiesen
+    _, r = _redeem(client, hd, a, "phone-" + secrets.token_hex(8))
+    assert r.status_code == 409 and "anderen Gerät" in r.json()["detail"]
+
+    # dasselbe Handy darf sich mit demselben Fahrer erneut koppeln
+    ha2 = _pair(client, hd, a, phone)
+    assert _tours(client, ha2).status_code == 200
+    assert _tours(client, ha).status_code == 401  # ältere Sitzung desselben Geräts endet
 
     # Entkoppeln durch die Disposition
-    r = client.post(f"/api/tms/drivers/{b}/device/unpair", headers=hd)
+    r = client.post(f"/api/tms/drivers/{a}/device/unpair", headers=hd)
     assert r.status_code == 200, r.text
-    r = _tours(client, hb2)
+    r = _tours(client, ha2)
     assert r.status_code == 401 and "Disposition" in r.json()["detail"]
-    assert _binding(client, hd, b) is None
-    assert _device(client.get("/api/tms/drivers", headers=hd).json()["drivers"], b) is None
-    assert client.post(f"/api/tms/drivers/{b}/device/unpair", headers=hd).status_code == 409
+    assert r.headers["X-TMS-Reason"] == "device-unpaired"
+    assert _binding(client, hd, a) is None
+    assert _device(client.get("/api/tms/drivers", headers=hd).json()["drivers"], a) is None
+    assert client.post(f"/api/tms/drivers/{a}/device/unpair", headers=hd).status_code == 409
     sandbox = runtime.demo._sandboxes[verify_token(hd["Authorization"][7:]).sid]
     assert [e.action for e in sandbox.dataset.audit][-1] == "device_unpair"
 
+    # danach ist das Handy frei für Fahrer B
+    hb = _pair(client, hd, b, phone)
+    assert _tours(client, hb).status_code == 200
+
+    # Abmelden in der App gibt das Gerät frei
+    assert client.post("/api/tms/driver/device/release", headers=hb).json()["released"] is True
+    assert _binding(client, hd, b) is None
+    assert _tours(client, hb).status_code == 401
+    ha3 = _pair(client, hd, a, phone)
+    assert _tours(client, ha3).status_code == 200
+
     # Fahrersitzung darf nicht entkoppeln
-    hc = _pair(client, hd, a, None)
+    hc = _pair(client, hd, drivers[3], None)
     assert client.post(f"/api/tms/drivers/{a}/device/unpair", headers=hc).status_code == 403
 
 

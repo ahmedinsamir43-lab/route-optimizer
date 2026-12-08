@@ -434,6 +434,19 @@ class IncidentNote(BaseModel):
     text: str
 
 
+class Message(BaseModel):
+    """Kurznachricht zwischen Disposition und Fahrer (Fahrer-App)."""
+
+    id: str
+    driver_id: str
+    tour_id: str | None = None
+    sender: str  # dispatch | driver
+    author: str
+    text: str
+    at: datetime
+    read_at: datetime | None = None  # vom Empfänger gelesen
+
+
 class Incident(BaseModel):
     """Bearbeitungsstand eines Ereignisses (Control Tower)."""
 

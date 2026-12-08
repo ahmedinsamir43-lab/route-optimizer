@@ -183,20 +183,36 @@ def detect(
                 )
             )
         if "route_deviation" in live.events:
+            far = "off_route" in live.events
+            dist = f" (rund {round(live.off_route_km)} km)" if live.off_route_km else ""
             events.append(
                 _event(
                     "route_deviation",
-                    Severity.WARNING,
-                    "Abweichung von der geplanten Route",
-                    f"{who} weicht von der geplanten Strecke ab.",
+                    Severity.CRITICAL if far else Severity.WARNING,
+                    "Fahrzeug weit abseits der geplanten Route"
+                    if far
+                    else "Abweichung von der geplanten Route",
+                    f"{who} weicht{dist} von der geplanten Strecke ab"
+                    + (" – Position laut Fahrer-App." if live.position_source == "gps" else "."),
                     now,
                     live,
                     [
                         _rec(
                             "contact_driver",
                             "Fahrer kontaktieren",
-                            "Umleitung oder Sperrung klären",
-                        )
+                            "Umleitung, Sperrung oder Fehlfahrt klären (Nachricht oder Anruf)",
+                        ),
+                        *(
+                            [
+                                _rec(
+                                    "reoptimize",
+                                    "Reihenfolge ab aktueller Position prüfen",
+                                    "ETA der offenen Stopps neu bewerten",
+                                )
+                            ]
+                            if far
+                            else []
+                        ),
                     ],
                 )
             )

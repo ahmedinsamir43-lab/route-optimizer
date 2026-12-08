@@ -256,6 +256,16 @@ class PairIn(Strict):
     driver_id: str = Field(min_length=1, max_length=32)
 
 
+class MessageIn(Strict):
+    text: str = Field(min_length=1, max_length=1000)
+    driver_id: str | None = Field(default=None, max_length=32)  # Disposition: Empfänger
+    tour_id: str | None = Field(default=None, max_length=40)
+
+
+class MessageReadIn(Strict):
+    driver_id: str | None = Field(default=None, max_length=32)
+
+
 class PairRedeemIn(Strict):
     code: str = Field(pattern=r"^\d{6}$")
 

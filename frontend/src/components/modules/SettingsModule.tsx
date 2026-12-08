@@ -79,6 +79,18 @@ const PARAMS: { key: string; label: string; unit: string; hint?: string }[] = [
   { key: "critical_delay_minutes", label: "Schwelle kritische Verspätung", unit: "min" },
   { key: "drive_time_warning_minutes", label: "Warnung vor Lenkzeitende", unit: "min" },
   { key: "gps_stale_minutes", label: "GPS-Signal veraltet nach", unit: "min" },
+  {
+    key: "off_route_warning_km",
+    label: "Routenabweichung: Warnung ab",
+    unit: "km",
+    hint: "Abstand der GPS-Position zur geplanten Strecke; mindestens 20 % der Teilstrecke",
+  },
+  {
+    key: "off_route_critical_km",
+    label: "Routenabweichung: kritisch ab",
+    unit: "km",
+    hint: "Tour wird kritisch eingestuft; mindestens 40 % der Teilstrecke",
+  },
 ];
 
 const VT_FIELDS: { key: keyof VehicleType; label: string }[] = [

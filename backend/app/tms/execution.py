@@ -57,7 +57,6 @@ DONE = ("done", "failed", "transferred")
 MAX_PINGS = 300
 STANDSTILL_MINUTES = 20.0
 STANDSTILL_RADIUS_KM = 0.3
-DEVIATION_KM = 8.0
 NOT_STARTED_GRACE_MIN = 15.0
 
 
@@ -212,7 +211,7 @@ def _evaluate_resumed(tour: Tour, at: datetime, config: TmsConfig) -> TourLive:
         tour=tour,
         at=at,
         phase=phase,
-        state=classify(phase, broken, live.gps_ok, delay, states, config),
+        state=classify(phase, broken, live.gps_ok, delay, states, config, live.events),
         progress=round(progress, 4),
         position=live.position,
         last_update=live.last_update,
@@ -417,10 +416,15 @@ def _evaluate_reported(tour: Tour, at: datetime, config: TmsConfig) -> TourLive:
                 )
                 if spread < STANDSTILL_RADIUS_KM and near_stop > 1.0:
                     events.append("unplanned_stop")
-            if next_open is not None and done_stops:
-                a, b = _pt(done_stops[-1].location), _pt(next_open.location)
-                if _off_route_km(position, a, b) > DEVIATION_KM:
-                    events.append("route_deviation")
+
+    # Routenabweichung: Abstand der GPS-Position von der Planstrecke (alle Abschnitte)
+    off_route: float | None = None
+    if last_ping is not None and phase == "in_progress":
+        off_route, level = route_offset(position, [_pt(s.location) for s in stops], config)
+        if level == "critical":
+            events.extend(["route_deviation", "off_route"])
+        elif level == "warning":
+            events.append("route_deviation")
 
     # Tätigkeit
     if phase == "completed":
@@ -493,7 +497,7 @@ def _evaluate_reported(tour: Tour, at: datetime, config: TmsConfig) -> TourLive:
         tour=tour,
         at=at,
         phase=phase,
-        state=classify(phase, broken, gps_ok, delay, states, config),
+        state=classify(phase, broken, gps_ok, delay, states, config, events),
         progress=round(progress, 4),
         position=position,
         last_update=last_update,
@@ -514,7 +518,30 @@ def _evaluate_reported(tour: Tour, at: datetime, config: TmsConfig) -> TourLive:
         events=events,
         position_source=position_source,
         since_break_minutes=round(since_break, 1),
+        off_route_km=off_route,
     )
+
+
+def route_offset(p: Point, path: list[Point], config: TmsConfig) -> tuple[float, str | None]:
+    """Kleinster Abstand von ``p`` zur Planstrecke und Stufe (``warning``/``critical``).
+
+    Die Planstrecke ist schematisch (Luftlinie zwischen den Stopps). Je Abschnitt gilt als
+    Toleranz der größere Wert aus fester Schwelle und 20 % (Warnung) bzw. 40 % (kritisch)
+    der Abschnittslänge, damit der übliche Straßenverlauf nicht als Abweichung zählt.
+    """
+    if len(path) < 2:
+        return 0.0, None
+    best = float("inf")
+    level: str | None = "critical"
+    for a, b in zip(path, path[1:], strict=False):
+        d = _off_route_km(p, a, b)
+        length = haversine_km(a[0], a[1], b[0], b[1])
+        best = min(best, d)
+        if d <= max(config.off_route_warning_km, 0.2 * length):
+            level = None
+        elif level == "critical" and d <= max(config.off_route_critical_km, 0.4 * length):
+            level = "warning"
+    return round(best, 1), level
 
 
 def _off_route_km(p: Point, a: Point, b: Point) -> float:

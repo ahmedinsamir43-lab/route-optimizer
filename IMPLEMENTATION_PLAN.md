@@ -89,7 +89,7 @@ Die Phasen 2 bis 6 sind gemeinsam umgesetzt. Ausgenommen ist auf Wunsch des Auft
 
 **Ergänzung Fahrergeräte:** Kopplung per sechsstelligem Code bzw. QR-Code (Demo: gemeinsame Sandbox von Disposition und Fahrergerät), Android-App mit Hintergrund-GPS (`android-app/`, Build über GitHub Actions, Verteilung über das Release `fahrer-app` und QR-Code zur Installationsseite), installierbare PWA. Fahrer-App mit Tourkarte, Navigationsübergabe, Offline-Puffer für Rückmeldungen und Positionen sowie Tätigkeitsprotokoll mit Lenk- und Ruhezeitanzeige (VO (EG) 561/2006, ArbZG; vereinfacht, kein Nachweis).
 
-**Abnahme (erfüllt):** 118 Backend-Tests, `ruff`, `prettier --check`, `eslint`, `tsc`, `next build` fehlerfrei; End-to-End-Durchlauf im Browser (Demo-Anmeldung, alle Module, Auftragsanlage, Auto-Planung mit Übernahme, Control Tower, Fahrer-App bis zur Zustellung) ohne Anwendungsfehler.
+**Abnahme (erfüllt):** 121 Backend-Tests, `ruff`, `prettier --check`, `eslint`, `tsc`, `next build` fehlerfrei; End-to-End-Durchlauf im Browser (Demo-Anmeldung, alle Module, Auftragsanlage, Auto-Planung mit Übernahme, Control Tower, Fahrer-App bis zur Zustellung) ohne Anwendungsfehler.
 
 ---
 

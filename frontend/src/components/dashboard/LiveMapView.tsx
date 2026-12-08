@@ -1,6 +1,7 @@
 "use client";
 
 import { Smartphone } from "lucide-react";
+import { useState } from "react";
 
 import { PageHeader } from "@/components/shell/AppShell";
 import { DeviceDetails } from "@/components/tms/DeviceStatus";
@@ -11,12 +12,18 @@ import { useTms } from "@/lib/tms/data";
 import { ago, fmt } from "@/lib/tms/format";
 import { liveTone } from "@/lib/tms/status";
 import { FleetMap } from "./FleetMap";
+import { TourDrawer } from "./TourDrawer";
 import { useSelectedTour } from "./TmsDashboard";
 
 /** Modul Live-Karte: Vollbildkarte mit Tourenliste und Detailbereich. */
 export function LiveMapView() {
-  const { overview, error, refresh } = useTms();
+  const { overview, error, refresh, updatedAt } = useTms();
   const [selected, select] = useSelectedTour();
+  const [drawer, setDrawer] = useState(false);
+  const open = (id: string | null) => {
+    select(id);
+    setDrawer(id !== null);
+  };
   if (error && !overview) return <ErrorState message={error} onRetry={refresh} />;
   const active = overview?.tours.filter((t) => t.status !== "assigned") ?? [];
   const row = overview?.tours.find((t) => t.id === selected) ?? null;
@@ -42,7 +49,7 @@ export function LiveMapView() {
               depots={overview.depots}
               now={overview.meta.now}
               selectedTourId={selected}
-              onSelectTour={select}
+              onSelectTour={open}
               height="h-[calc(100dvh-170px)] min-h-[480px]"
             />
           ) : (
@@ -84,6 +91,13 @@ export function LiveMapView() {
               <div className="mt-3 border-t border-line pt-3">
                 <DeviceDetails device={deviceOf(row.driver?.id)} />
               </div>
+              <button
+                type="button"
+                onClick={() => setDrawer(true)}
+                className="mt-3 w-full rounded-lg bg-accent px-3 py-1.5 text-xs font-semibold text-on-accent hover:bg-accent-hover"
+              >
+                Stopps, ETA und Nachrichten
+              </button>
             </div>
           ) : null}
           <ul className="min-h-0 flex-1 divide-y divide-line overflow-y-auto">
@@ -91,7 +105,7 @@ export function LiveMapView() {
               <li key={t.id}>
                 <button
                   type="button"
-                  onClick={() => select(t.id)}
+                  onClick={() => open(t.id)}
                   className={`flex w-full items-center gap-3 px-4 py-2.5 text-left text-xs ${t.id === selected ? "bg-accent-soft" : "hover:bg-surface-2"}`}
                 >
                   <span
@@ -124,6 +138,14 @@ export function LiveMapView() {
           </ul>
         </aside>
       </div>
+      {row && drawer && (
+        <TourDrawer
+          row={row}
+          refreshKey={updatedAt}
+          onClose={() => setDrawer(false)}
+          onShowOnMap={() => setDrawer(false)}
+        />
+      )}
     </>
   );
 }

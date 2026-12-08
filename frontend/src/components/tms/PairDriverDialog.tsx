@@ -252,8 +252,9 @@ export function PairDriverDialog({
               <>
                 {row?.device_binding && (
                   <p className="rounded-lg border border-warn-line bg-warn-soft px-3 py-2 text-xs text-warn-text">
-                    Für {row.name} ist bereits ein Gerät gekoppelt. Wird der Code eingelöst, meldet
-                    sich das bisherige Gerät ab.
+                    Für {row.name} ist bereits ein Gerät gekoppelt. Der Code lässt sich nur auf
+                    diesem Gerät einlösen (z. B. nach Ablauf der Sitzung). Für ein anderes Gerät
+                    zuerst unter Fahrer → Gerät entkoppeln.
                   </p>
                 )}
                 <div className="flex flex-col items-center gap-3 sm:flex-row sm:items-start">
@@ -309,9 +310,10 @@ export function PairDriverDialog({
               </li>
             </ol>
             <p className="text-xs text-fg-subtle">
-              Je Gerät ist genau ein Fahrer gekoppelt: Eine neue Kopplung beendet die bisherige des
-              Geräts und des Fahrers. Entkoppeln unter <em>Fahrer</em> → Fahrer auswählen →{" "}
-              <em>Gerät entkoppeln</em>.
+              Je Gerät genau ein Fahrer und je Fahrer genau ein Gerät: Ein gekoppeltes Handy lässt
+              sich erst nach dem Entkoppeln (<em>Fahrer</em> → Fahrer auswählen →{" "}
+              <em>Gerät entkoppeln</em>) oder dem Abmelden in der Fahrer-App mit einem anderen
+              Fahrer verbinden.
             </p>
             <p className="text-xs text-fg-subtle">
               {principal?.workspace === "demo"
