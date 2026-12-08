@@ -1,6 +1,6 @@
 "use client";
 
-import { Wifi, WifiOff } from "lucide-react";
+import { AlertOctagon, Wifi, WifiOff } from "lucide-react";
 import { useMemo, useState } from "react";
 
 import { Pill } from "@/components/ui/Pill";
@@ -8,8 +8,8 @@ import { Progress } from "@/components/ui/Progress";
 import { Segmented } from "@/components/ui/Segmented";
 import { EmptyState } from "@/components/ui/States";
 import { statusLabel } from "@/i18n";
-import { ago, fmt } from "@/lib/tms/format";
-import { driverTone } from "@/lib/tms/status";
+import { ago, delayTone, fmt } from "@/lib/tms/format";
+import { TONE_CLASSES, driverTone } from "@/lib/tms/status";
 import type { DriverRow } from "@/lib/tms/types";
 
 const ORDER: Record<string, number> = {
@@ -82,6 +82,9 @@ export function DriverOverview({
               d.remaining_drive_block_minutes,
               d.remaining_drive_day_minutes,
             );
+            const running = d.tour_phase === "in_progress";
+            const late = running ? (d.end_delay_minutes ?? d.delay_minutes ?? 0) : 0;
+            const duty = running ? d.duty_forecast : null;
             return (
               <li key={d.id}>
                 <button
@@ -113,10 +116,36 @@ export function DriverOverview({
                     <span className="block truncate">{d.place ? `bei ${d.place}` : "–"}</span>
                     <span className="block text-fg-subtle">
                       {d.last_update ? ago(d.last_update, now) : "keine Position"}
-                      {d.eta_end &&
-                        d.tour_phase !== "completed" &&
-                        ` · ETA ${fmt.clock(d.eta_end)}`}
                     </span>
+                    {d.eta_end && d.tour_phase !== "completed" && (
+                      <span className="block text-fg-subtle">
+                        ETA {fmt.clock(d.eta_end)}
+                        {running && Math.round(late) >= 5 && (
+                          <span
+                            className={`font-medium ${TONE_CLASSES[delayTone(late)].text}`}
+                            title={`Verspätung am Tourende: Plan ${fmt.clock(d.planned_end ?? null)}, Prognose ${fmt.clock(d.eta_end)}`}
+                          >
+                            {" "}
+                            <span className="whitespace-nowrap">· {fmt.delta(late)}</span> verspätet
+                          </span>
+                        )}
+                      </span>
+                    )}
+                    {duty && duty.state !== "ok" && (
+                      <span
+                        className={`mt-0.5 flex items-start gap-1 font-medium ${
+                          duty.state === "violation" ? "text-bad-text" : "text-warn-text"
+                        }`}
+                        title={`${duty.state === "violation" ? "Überschreitung" : "Knapp"}: ${duty.exceeded.join(", ")} – Prognose bis Tourende, Schätzung ohne Tachographendaten`}
+                      >
+                        <AlertOctagon className="mt-0.5 h-3 w-3 shrink-0" aria-hidden />
+                        <span>
+                          {duty.state === "violation"
+                            ? "Arbeitszeit: Überschreitung droht"
+                            : "Arbeitszeit: Grenze knapp"}
+                        </span>
+                      </span>
+                    )}
                   </span>
                   <span
                     className="flex flex-col gap-1"
@@ -140,7 +169,8 @@ export function DriverOverview({
         </ul>
       )}
       <p className="border-t border-line px-4 py-2 text-[11px] text-fg-subtle">
-        Rest-Lenkzeit: Schätzung aus Planung und simuliertem Verlauf, kein Tachographennachweis.
+        Rest-Lenkzeit und Verspätung: Schätzung aus Planung, GPS und simuliertem Verlauf, kein
+        Tachographennachweis.
       </p>
     </div>
   );

@@ -52,6 +52,42 @@ export interface TourStopView {
   delay_minutes: number;
   window_state: "ok" | "risk" | "late" | null;
   service_minutes: number;
+  /** Ansprechpartner des Kunden (Lieferstopps) */
+  contact?: { name: string | null; phone: string | null; email: string | null } | null;
+  /** letzte vermerkte Kundenbenachrichtigung */
+  notified_at?: string | null;
+}
+
+export type ForecastState = "ok" | "warning" | "violation";
+
+export interface ForecastCheck {
+  key: "drive" | "work" | "shift";
+  label: string;
+  minutes: number;
+  limit: number;
+  warn: number;
+  state: ForecastState;
+  basis: string;
+}
+
+/** Prognose einer laufenden Tour: Restplan, Mehrstrecke, Mehrkosten, Tagesgrenzen. */
+export interface TourForecast {
+  /** gps: Restplan ab GPS-Position neu berechnet; plan: Fortschreibung des Plans */
+  source: "gps" | "plan";
+  extra_km: number;
+  extra_drive_minutes: number;
+  end_delay_minutes: number;
+  planned_work_minutes: number;
+  work_minutes: number;
+  extra_work_minutes: number;
+  drive_minutes: number;
+  shift_minutes: number;
+  break_minutes: number;
+  state: ForecastState;
+  checks: ForecastCheck[];
+  breaks: { start: string; minutes: number }[];
+  path: LatLng[];
+  extra_cost: CostBreakdown | null;
 }
 
 export interface CostBreakdown {
@@ -115,6 +151,7 @@ export interface TourRow {
   position_source: string;
   /** Abstand der GPS-Position von der Planstrecke (km), nur bei gemeldeten Touren */
   off_route_km?: number | null;
+  forecast?: TourForecast | null;
   /** Weiterfahrt nach Panne (Stillstand) */
   resume_at?: string | null;
   service_date: string;
@@ -211,6 +248,16 @@ export interface DriverRow {
   state: LiveState | null;
   progress: number | null;
   eta_end: string | null;
+  planned_end?: string | null;
+  delay_minutes?: number | null;
+  end_delay_minutes?: number | null;
+  duty_forecast?: {
+    state: ForecastState;
+    work_minutes: number;
+    drive_minutes: number;
+    shift_minutes: number;
+    exceeded: string[];
+  } | null;
   position: LatLng | null;
   place: string | null;
   last_update: string | null;

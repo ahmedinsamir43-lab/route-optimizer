@@ -20,10 +20,12 @@ from __future__ import annotations
 from bisect import bisect_right
 from datetime import datetime, timedelta
 
+from ..timeplan import TimeConfig, Window, simulate
 from .config import TmsConfig
 from .domain import (
     ACTIVE_TOUR_STATUSES,
     RELEASED_STATUSES,
+    CostBreakdown,
     LatLng,
     Location,
     Order,
@@ -43,6 +45,8 @@ from .live import (
     DAILY_DRIVE_LIMIT_MIN,
     DRIVE_BLOCK_LIMIT_MIN,
     DRIVER_STATUS_BY_ACTIVITY,
+    DutyCheck,
+    Forecast,
     Point,
     StopState,
     TourLive,
@@ -51,13 +55,18 @@ from .live import (
     evaluate,
     window_state,
 )
-from .planning import PlanStop, plan_tour
+from .planning import PLAN_DRIVE_LIMIT_MINUTES, PLAN_WORK_LIMIT_MINUTES, PlanStop, plan_tour
 
 DONE = ("done", "failed", "transferred")
 MAX_PINGS = 300
 STANDSTILL_MINUTES = 20.0
 STANDSTILL_RADIUS_KM = 0.3
 NOT_STARTED_GRACE_MIN = 15.0
+
+# Tagesgrenzen für die Prognose (Minuten): (Hinweis ab, Verstoß über)
+DRIVE_DAY_WARN, DRIVE_DAY_LIMIT = 540.0, 600.0  # Art. 6 Abs. 1 VO (EG) 561/2006: 9 h / 10 h
+WORK_DAY_WARN, WORK_DAY_LIMIT = 570.0, 600.0  # § 3, § 21a ArbZG: höchstens 10 h
+SHIFT_WARN, SHIFT_LIMIT = 780.0, 900.0  # Art. 8: 11 h (reduziert 9 h) Ruhe binnen 24 h
 
 
 class ExecutionError(ValueError):
@@ -79,10 +88,278 @@ def evaluate_tour(tour: Tour, at: datetime, config: TmsConfig) -> TourLive:
     if tour.status in (TourStatus.DRAFT, TourStatus.CANCELLED):
         return evaluate(tour, at, config)  # Planstatus ohne Ausführung
     if tour.execution.mode == "reported":
-        return _evaluate_reported(tour, at, config)
-    if tour.execution.resume is not None:
-        return _evaluate_resumed(tour, at, config)
-    return evaluate(tour, at, config)
+        live = _evaluate_reported(tour, at, config)
+    elif tour.execution.resume is not None:
+        live = _evaluate_resumed(tour, at, config)
+    else:
+        live = evaluate(tour, at, config)
+    _complete_forecast(live, config)
+    return live
+
+
+# --------------------------------------------------------------------------- Prognose
+
+
+def _plan_speed_kmh(tour: Tour) -> float:
+    """Planmäßige Durchschnittsgeschwindigkeit der Tour (Strecke / Lenkzeit)."""
+    km = sum(s.distance_from_prev_km for s in tour.stops)
+    minutes = sum(s.drive_minutes_from_prev for s in tour.stops)
+    return km / minutes * 60 if km > 0 and minutes > 0 else 60.0
+
+
+def _since_break(tour: Tour, at: datetime) -> tuple[float, float]:
+    """Lenk- und Arbeitszeit seit Tourstart bzw. letzter Pause (Minuten).
+
+    Letzte Pause: gemeldetes Pausenende der Fahrer-App oder Ende einer zurückliegenden
+    Planpause. Arbeitszeit = verstrichene Zeit, Lenkzeit = Arbeitszeit abzüglich der
+    Standzeiten an Stopps (Schätzung aus den Rückmeldungen).
+    """
+    ex = tour.execution
+    planned = [
+        b.start + timedelta(minutes=b.minutes)
+        for b in tour.breaks
+        if b.start + timedelta(minutes=b.minutes) <= at
+        and tour.stops[min(b.after_sequence, len(tour.stops) - 1)].exec_status in DONE
+    ]
+    anchor = max(
+        (t for t in (ex.started_at, ex.last_break_end, *planned) if t is not None), default=at
+    )
+    work = max(0.0, _min(anchor, at))
+    service = 0.0
+    for s in tour.stops:
+        if s.actual_arrival is None:
+            continue
+        a = max(s.actual_arrival, anchor)
+        d = min(s.actual_departure or at, at)
+        if d > a:
+            service += _min(a, d)
+    return max(0.0, work - service), work
+
+
+def _stop_state(stop: TourStop, k: int, arrival: datetime) -> StopState:
+    window = stop.window
+    return StopState(
+        sequence=k,
+        kind=stop.kind,
+        order_id=stop.order_id,
+        name=stop.location.name,
+        city=stop.location.city,
+        lat=stop.location.lat,
+        lng=stop.location.lng,
+        planned_arrival=stop.planned_arrival,
+        window_start=window.start if window else None,
+        window_end=window.end if window else None,
+        state="open",
+        arrival=arrival,
+        departure=None,
+        delay_minutes=round(_min(stop.planned_arrival, arrival), 1),
+        window_state=(
+            window_state(arrival, window.end if window else None, False)
+            if stop.kind == "delivery"
+            else None
+        ),
+    )
+
+
+def _gps_rest(
+    tour: Tour,
+    first: int,
+    at: datetime,
+    position: Point,
+    pending_break: float,
+    config: TmsConfig,
+) -> tuple[list[StopState], Forecast]:
+    """Restplan ab der GPS-Position neu berechnen (Reihenfolge unverändert).
+
+    Erster Abschnitt: Luftlinie Position -> nächster Stopp x Umwegfaktor bei planmäßiger
+    Durchschnittsgeschwindigkeit; weitere Abschnitte wie geplant. Lenkzeitunterbrechungen
+    und Ruhepausen werden nach denselben Regeln wie in der Planung eingefügt, ausgehend von
+    der geschätzten Lenk- und Arbeitszeit seit der letzten Pause. Planzeiten bleiben die
+    verbindliche Bezugsgröße; eine geänderte Reihenfolge bleibt ein Vorschlag (Disponent).
+    """
+    rest = tour.stops[first:]
+    kmh = _plan_speed_kmh(tour)
+    start = at + timedelta(minutes=pending_break)
+    drive0, work0 = (0.0, 0.0) if pending_break > 0 else _since_break(tour, at)
+    nxt, prev = rest[0], tour.stops[first - 1]
+    to_next = (
+        haversine_km(position[0], position[1], nxt.location.lat, nxt.location.lng)
+        * config.detour_factor
+    )
+    n = len(rest) + 1
+    duration = [[0] * n for _ in range(n)]
+    duration[0][1] = round(to_next / kmh * 3600)
+    for i in range(1, n - 1):
+        duration[i][i + 1] = round(rest[i].drive_minutes_from_prev * 60)
+    windows = [Window(None, None)]
+    for s in rest:
+        if s.window is not None and s.kind == "delivery":
+            windows.append(
+                Window(
+                    round((s.window.start - start).total_seconds()),
+                    round((s.window.end - start).total_seconds()),
+                )
+            )
+        else:
+            windows.append(Window(None, None))
+    schedule = simulate(
+        list(range(n)),
+        duration,
+        [0.0, *[s.service_minutes for s in rest]],
+        TimeConfig(
+            start=start,
+            windows=windows,
+            drive_limit_s=round(PLAN_DRIVE_LIMIT_MINUTES * 60),
+            work_limit_s=round(PLAN_WORK_LIMIT_MINUTES * 60),
+            initial_drive_s=round(drive0 * 60),
+            initial_work_s=round(work0 * 60),
+            max_shift_s=None,
+        ),
+    )
+    states = [
+        _stop_state(s, k, timing.arrival)
+        for k, (s, timing) in enumerate(zip(rest, schedule.stops[1:], strict=True), start=first)
+    ]
+    # Mehrstrecke: Umweg über die aktuelle Position ggü. dem geplanten Abschnitt
+    via = (
+        haversine_km(prev.location.lat, prev.location.lng, position[0], position[1])
+        * config.detour_factor
+        + to_next
+    )
+    extra_km = max(0.0, via - nxt.distance_from_prev_km)
+    # Pausen: bereits zurückliegende Planpausen, gemeldete bzw. laufende Pause, Prognose
+    left = tour.stops[first - 1].actual_departure or tour.execution.started_at or at
+    taken = sum(b.minutes for b in tour.breaks if b.after_sequence < first - 1)
+    last_break = tour.execution.last_break_end
+    if pending_break > 0 or (last_break is not None and last_break > left):
+        taken += 45.0
+    forecast_breaks = [(b.start, b.duration_s / 60) for b in schedule.breaks]
+    # Lenkzeit: geplante Abschnitte bis zum letzten Stopp, seit Abfahrt verstrichene Zeit
+    # (ohne Pause) und prognostizierte Restlenkzeit
+    since_left = max(0.0, _min(left, at) - (45.0 if pending_break > 0 else 0.0))
+    drive_total = (
+        sum(s.drive_minutes_from_prev for s in tour.stops[:first])
+        + since_left
+        + schedule.driving_s / 60
+    )
+    return states, Forecast(
+        source="gps",
+        extra_km=round(extra_km, 1),
+        extra_drive_minutes=round(max(0.0, drive_total - tour.drive_minutes), 1),
+        end_delay_minutes=0.0,
+        planned_work_minutes=0.0,
+        work_minutes=0.0,
+        drive_minutes=0.0,
+        shift_minutes=0.0,
+        extra_work_minutes=0.0,
+        break_minutes=taken + sum(m for _, m in forecast_breaks),
+        breaks=forecast_breaks,
+        path=[position, *[_pt(s.location) for s in rest]],
+    )
+
+
+def _check(key: str, label: str, value: float, warn: float, limit: float, basis: str) -> DutyCheck:
+    state = "violation" if value > limit + 0.5 else "warning" if value > warn + 0.5 else "ok"
+    return DutyCheck(key, label, round(value, 1), limit, warn, state, basis)
+
+
+def _complete_forecast(live: TourLive, config: TmsConfig) -> None:
+    """Mehrstrecke, Mehrkosten und Tagesgrenzen aus dem prognostizierten Verlauf.
+
+    Bezug ist die Tour (ein Einsatz je Fahrer und Tag im Dienstplan). Arbeitszeit = Einsatz
+    vom Tourstart bis zum prognostizierten Tourende abzüglich Pausen. Personalmehrkosten =
+    Mehrarbeitszeit ggü. Plan x Stundensatz; Kraftstoff, Maut und streckenabhängige
+    Fahrzeugkosten proportional zur Mehrstrecke (Fixkosten je Einsatztag unverändert).
+    Schätzwerte ohne Tachographendaten.
+    """
+    tour = live.tour
+    if live.phase != "in_progress" or live.eta_end is None:
+        live.forecast = None
+        return
+    p = tour.planned_cost
+    fc = live.forecast
+    planned_breaks = sum(b.minutes for b in tour.breaks)
+    if fc is None:
+        ratio = live.estimated_cost.fuel_eur / p.fuel_eur if p.fuel_eur > 0 else 1.0
+        extra_km = max(0.0, tour.distance_km * (ratio - 1))
+        fc = Forecast(
+            source="plan",
+            extra_km=round(extra_km, 1),
+            extra_drive_minutes=round(max(0.0, tour.drive_minutes * (ratio - 1)), 1),
+            end_delay_minutes=0.0,
+            planned_work_minutes=0.0,
+            work_minutes=0.0,
+            drive_minutes=0.0,
+            shift_minutes=0.0,
+            extra_work_minutes=0.0,
+            break_minutes=planned_breaks,
+        )
+    start = tour.execution.started_at or tour.planned_start
+    fc.shift_minutes = round(max(0.0, _min(start, live.eta_end)), 1)
+    fc.planned_work_minutes = round(_min(tour.planned_start, tour.planned_end) - planned_breaks, 1)
+    fc.work_minutes = round(max(0.0, fc.shift_minutes - fc.break_minutes), 1)
+    fc.extra_work_minutes = round(max(0.0, fc.work_minutes - fc.planned_work_minutes), 1)
+    fc.drive_minutes = round(tour.drive_minutes + fc.extra_drive_minutes, 1)
+    fc.end_delay_minutes = round(_min(tour.planned_end, live.eta_end), 1)
+    fc.checks = [
+        _check(
+            "drive",
+            "Tageslenkzeit",
+            fc.drive_minutes,
+            DRIVE_DAY_WARN,
+            DRIVE_DAY_LIMIT,
+            "Art. 6 Abs. 1 VO (EG) 561/2006: 9 h, höchstens zweimal je Woche 10 h",
+        ),
+        _check(
+            "work",
+            "Arbeitszeit",
+            fc.work_minutes,
+            WORK_DAY_WARN,
+            WORK_DAY_LIMIT,
+            "§ 3, § 21a ArbZG: werktäglich höchstens 10 h (ohne Pausen)",
+        ),
+        _check(
+            "shift",
+            "Einsatzzeit",
+            fc.shift_minutes,
+            SHIFT_WARN,
+            SHIFT_LIMIT,
+            "Art. 8 VO (EG) 561/2006: tägliche Ruhezeit 11 h (reduziert 9 h) binnen 24 h",
+        ),
+    ]
+    factor = (tour.distance_km + fc.extra_km) / tour.distance_km if tour.distance_km > 0 else 1.0
+    fixed = min(p.vehicle_eur, tour.vehicle_fixed_eur or 0.0)  # Fixkosten je Einsatztag
+    fuel, toll = p.fuel_eur * factor, p.toll_eur * factor
+    vehicle = fixed + (p.vehicle_eur - fixed) * factor
+    labor = p.labor_eur + fc.extra_work_minutes / 60 * config.hourly_wage_eur
+    live.estimated_cost = CostBreakdown(
+        fuel_eur=round(fuel, 2),
+        labor_eur=round(labor, 2),
+        toll_eur=round(toll, 2),
+        vehicle_eur=round(vehicle, 2),
+        total_eur=round(fuel + labor + toll + vehicle, 2),
+    )
+    e = live.estimated_cost
+    fc.extra_cost = CostBreakdown(
+        fuel_eur=round(e.fuel_eur - p.fuel_eur, 2),
+        labor_eur=round(e.labor_eur - p.labor_eur, 2),
+        toll_eur=round(e.toll_eur - p.toll_eur, 2),
+        vehicle_eur=round(e.vehicle_eur - p.vehicle_eur, 2),
+        total_eur=round(e.total_eur - p.total_eur, 2),
+    )
+    live.forecast = fc
+    flag = {"violation": "duty_overrun", "warning": "duty_risk"}.get(fc.state)
+    if flag is not None and flag not in live.events:
+        live.events.append(flag)
+        live.state = classify(
+            live.phase,
+            "breakdown" in live.events,
+            live.gps_ok,
+            live.delay_minutes,
+            live.stops,
+            config,
+            live.events,
+        )
 
 
 def _done_state(stop: TourStop, k: int) -> StopState:
@@ -274,6 +551,8 @@ def _evaluate_reported(tour: Tour, at: datetime, config: TmsConfig) -> TourLive:
     if ex.activity == "break" and ex.activity_since is not None:
         pending_break = max(0.0, 45 - _min(ex.activity_since, at))
     first_open = True
+    first_open_k: int | None = None
+    first_cursor: datetime | None = None
     for k, stop in enumerate(stops):
         window = stop.window
         if stop.exec_status in DONE:
@@ -316,6 +595,8 @@ def _evaluate_reported(tour: Tour, at: datetime, config: TmsConfig) -> TourLive:
             )
             continue
         # offener Stopp: Ankunftsprognose
+        if first_open:
+            first_open_k, first_cursor = k, cursor
         drive = stop.drive_minutes_from_prev
         if not started and k == 0:
             arrival = cursor
@@ -370,6 +651,22 @@ def _evaluate_reported(tour: Tour, at: datetime, config: TmsConfig) -> TourLive:
         cursor = departure
         previous = stop
         first_open = False
+
+    # Neuberechnung ab GPS-Position: Fahrzeug unterwegs zum nächsten offenen Stopp
+    gps_forecast: Forecast | None = None
+    if (
+        phase == "in_progress"
+        and last_ping is not None
+        and first_open_k is not None
+        and first_open_k > 0
+        and first_cursor is not None
+        and last_ping.at >= first_cursor
+        and not any(s.exec_status == "arrived" for s in stops)
+    ):
+        rest_states, gps_forecast = _gps_rest(
+            tour, first_open_k, at, (last_ping.lat, last_ping.lng), pending_break, config
+        )
+        states[first_open_k:] = rest_states
 
     # Position
     done_stops = [s for s in stops if s.exec_status in DONE or s.exec_status == "arrived"]
@@ -520,6 +817,7 @@ def _evaluate_reported(tour: Tour, at: datetime, config: TmsConfig) -> TourLive:
         position_source=position_source,
         since_break_minutes=round(since_break, 1),
         off_route_km=off_route,
+        forecast=gps_forecast,
     )
 
 

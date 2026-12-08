@@ -4,7 +4,6 @@ import {
   Ban,
   CheckCircle2,
   ClipboardList,
-  Copy,
   FileDown,
   FileUp,
   Mail,
@@ -39,6 +38,7 @@ import { useAction, useResource } from "@/lib/tms/hooks";
 import { ORDER_STATUS_TONE, PRIORITY, berlinDate, joinAddress } from "@/lib/tms/labels";
 import { useSession } from "@/lib/tms/session";
 import type { CustomerRow, DepotFull, Meta, OrderRow } from "@/lib/tms/types";
+import { CustomerNotice } from "@/components/tms/CustomerNotice";
 import { OrderForm } from "./OrderForm";
 
 type Filter = "active" | "new" | "open" | "planned" | "running" | "delivered" | "cancelled" | "all";
@@ -67,84 +67,6 @@ const FILTER_LABEL: Record<Filter, string> = {
 
 const CSV_TEMPLATE = `kunde;empfaenger;lieferadresse;ort;lat;lng;datum;von;bis;paletten;gewicht_kg;prioritaet;referenz;hinweise
 Beispielkunde GmbH;Filiale Nord;Musterstraße 1, 50667;Köln;;;TT.MM.JJJJ;08:00;12:00;4;1400;normal;PO-4711;Rampe 3`;
-
-function NotificationDialog({ order, onClose }: { order: OrderRow; onClose: () => void }) {
-  const draft = useResource<{
-    to: string | null;
-    subject: string;
-    body: string;
-    channel: string;
-    sent: { at: string; note: string | null }[];
-  }>(`orders/${order.id}/notification`);
-  const { busy, run } = useAction();
-  const [copied, setCopied] = useState(false);
-  const d = draft.data;
-  return (
-    <Dialog
-      open
-      onClose={onClose}
-      title={`Kundenbenachrichtigung ${order.number}`}
-      width="max-w-2xl"
-      footer={
-        d && (
-          <>
-            <Button
-              icon={Copy}
-              onClick={async () => {
-                try {
-                  await navigator.clipboard.writeText(`${d.subject}\n\n${d.body}`);
-                  setCopied(true);
-                } catch {
-                  setCopied(false);
-                }
-              }}
-            >
-              {copied ? "Kopiert" : "Text kopieren"}
-            </Button>
-            <Button
-              variant="primary"
-              icon={CheckCircle2}
-              busy={busy === "sent"}
-              onClick={async () => {
-                const ok = await run(
-                  "sent",
-                  () => api("POST", `orders/${order.id}/notification`, { subject: d.subject }),
-                  "Als versendet vermerkt",
-                );
-                if (ok) draft.reload();
-              }}
-            >
-              Als versendet vermerken
-            </Button>
-          </>
-        )
-      }
-    >
-      {draft.error ? (
-        <ErrorState message={draft.error} onRetry={draft.reload} />
-      ) : !d ? (
-        <Skeleton className="h-48" />
-      ) : (
-        <div className="flex flex-col gap-3 text-sm">
-          <p className="rounded-lg border border-warn/40 bg-warn-soft px-3 py-2 text-xs text-warn-text">
-            {d.channel}. Die Plattform versendet keine E-Mails; bitte den Text in Ihr
-            E-Mail-Programm übernehmen und den Versand hier vermerken.
-          </p>
-          <p className="text-xs text-fg-subtle">
-            An: {d.to ?? "keine E-Mail-Adresse beim Kunden hinterlegt"}
-          </p>
-          <p className="font-medium text-fg">{d.subject}</p>
-          <Textarea readOnly rows={9} value={d.body} />
-          {d.sent.length > 0 && (
-            <p className="text-xs text-fg-subtle">
-              Bereits vermerkt: {d.sent.map((x) => fmt.dateTime(x.at)).join(", ")}
-            </p>
-          )}
-        </div>
-      )}
-    </Dialog>
-  );
-}
 
 function ImportDialog({ onClose, onDone }: { onClose: () => void; onDone: () => void }) {
   const [content, setContent] = useState("");
@@ -421,7 +343,13 @@ function OrderDrawer({
           setConfirmCancel(false);
         }}
       />
-      {notify && <NotificationDialog order={order} onClose={() => setNotify(false)} />}
+      {notify && (
+        <CustomerNotice
+          orderId={order.id}
+          orderNumber={order.number}
+          onClose={() => setNotify(false)}
+        />
+      )}
     </Drawer>
   );
 }

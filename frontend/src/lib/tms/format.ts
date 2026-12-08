@@ -1,4 +1,5 @@
 import { formatClock } from "@/lib/format";
+import type { Tone } from "@/lib/tms/status";
 
 const de0 = new Intl.NumberFormat("de-DE", { maximumFractionDigits: 0 });
 const de1 = new Intl.NumberFormat("de-DE", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
@@ -36,7 +37,25 @@ export const fmt = {
     const rest = total % 60;
     return h ? `${h} h ${String(rest).padStart(2, "0")} min` : `${rest} min`;
   },
+  /** Abweichung mit Vorzeichen, z. B. „+1 h 05 min“, „−3 min“, „±0 min“. */
+  delta: (m: number) => {
+    const r = Math.round(m);
+    if (r === 0) return "±0 min";
+    return `${r > 0 ? "+" : "−"}${fmt.minutes(Math.abs(r))}`;
+  },
+  /** Betrag mit Vorzeichen in Euro, z. B. „+12,40 €“. */
+  eurDelta: (v: number) =>
+    `${v >= 0.005 ? "+" : v <= -0.005 ? "−" : "±"}${eur2.format(Math.abs(v))}`,
 };
+
+/** Ampelton einer Abweichung gegenüber der Planankunft (Minuten). */
+export function delayTone(minutes: number | null | undefined, late?: boolean): Tone {
+  if (late) return "bad";
+  const m = minutes ?? 0;
+  if (m >= 30) return "bad";
+  if (m >= 10) return "warn";
+  return "good";
+}
 
 /** Abstand zweier Zeitpunkte in ganzen Minuten (positiv, wenn b nach a liegt). */
 export function minutesBetween(a: string, b: string): number {

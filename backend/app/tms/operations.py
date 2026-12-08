@@ -732,6 +732,11 @@ def inject_scenario(s: Snapshot, tour_id: str, data: ScenarioIn) -> Tour:
 # =========================================================================== Benachrichtigung
 
 
+def _span(minutes: int) -> str:
+    hours, rest = divmod(minutes, 60)
+    return f"{hours} h {rest} min" if hours else f"{rest} min"
+
+
 def notification_draft(s: Snapshot, order_id: str) -> dict[str, object]:
     ds = s.dataset
     order = _get(ds.orders, order_id, "Auftrag")
@@ -744,14 +749,25 @@ def notification_draft(s: Snapshot, order_id: str) -> dict[str, object]:
         eta = st.arrival if st else None
     w = order.delivery_window
     greeting = f"Guten Tag {customer.contact_name}," if customer.contact_name else "Guten Tag,"
-    if eta is not None and eta > w.end:
+    planned = None
+    if tour is not None:
+        stop = next((x for x in tour.stops if x.order_id == order.id), None)
+        planned = stop.planned_arrival if stop else None
+    late_by = round((eta - planned).total_seconds() / 60) if eta and planned else 0
+    if eta is not None and (eta > w.end or late_by >= 15):
         subject = f"Lieferverzögerung Auftrag {order.number}"
         body = (
             f"{greeting}\n\nIhre Lieferung {order.number}"
             + (f" (Ihre Referenz {order.reference})" if order.reference else "")
             + f" nach {order.delivery.city} trifft voraussichtlich um "
-            f"{eta.astimezone(LOCAL_TZ):%H:%M} Uhr ein und damit nach dem vereinbarten Zeitfenster "
-            f"({w.start.astimezone(LOCAL_TZ):%H:%M}–{w.end.astimezone(LOCAL_TZ):%H:%M} Uhr).\n"
+            f"{eta.astimezone(LOCAL_TZ):%H:%M} Uhr ein"
+            + (f" (rund {_span(late_by)} später als geplant)" if late_by >= 5 else "")
+            + (
+                " und damit nach dem vereinbarten Zeitfenster "
+                if eta > w.end
+                else " und damit innerhalb des vereinbarten Zeitfensters "
+            )
+            + f"({w.start.astimezone(LOCAL_TZ):%H:%M}–{w.end.astimezone(LOCAL_TZ):%H:%M} Uhr).\n"
             "Wir bitten die Verzögerung zu entschuldigen und informieren Sie bei weiteren "
             "Änderungen.\n\n"
             "Mit freundlichen Grüßen\nIhre Disposition"
@@ -778,6 +794,9 @@ def notification_draft(s: Snapshot, order_id: str) -> dict[str, object]:
         "subject": subject,
         "body": body,
         "eta": eta.isoformat() if eta else None,
+        "planned_arrival": planned.isoformat() if planned else None,
+        "phone": customer.phone,
+        "contact_name": customer.contact_name,
         "channel": "E-Mail (Versand nicht angebunden – Text kopieren)",
         "sent": [h.model_dump(mode="json") for h in order.history if h.status == "notified"],
     }

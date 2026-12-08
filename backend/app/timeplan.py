@@ -92,6 +92,9 @@ class TimeConfig:
     break_s: int = 45 * 60
     # optional: Arbeitszeit (Lenken, Service) bis zur Pause (§ 4 ArbZG: höchstens 6 h)
     work_limit_s: int | None = None
+    # Lenk- bzw. Arbeitszeit seit der letzten Pause zu Beginn (Prognose einer laufenden Tour)
+    initial_drive_s: int = 0
+    initial_work_s: int = 0
     max_shift_s: int | None = 600 * 60
     max_daily_drive_s: int = 540 * 60
     profile: SpeedProfile | None = None
@@ -199,8 +202,10 @@ def simulate(
 ) -> Schedule:
     """Ereignissimulation einer Tour in der gegebenen Reihenfolge."""
     t = config.start
-    drive_since_break = 0
-    work_since_break = 0
+    drive_since_break = max(0, min(config.initial_drive_s, config.drive_limit_s))
+    work_since_break = max(0, config.initial_work_s)
+    if config.work_limit_s is not None:
+        work_since_break = min(work_since_break, config.work_limit_s)
     stops: list[StopTiming] = []
     legs: list[LegTiming] = []
     breaks: list[BreakEvent] = []
@@ -219,6 +224,9 @@ def simulate(
                 and work_since_break > 0
                 and work_since_break + remaining + round(service_minutes[node] * 60)
                 > config.work_limit_s
+                # nur wenn Fahrt und Service nach der Pause in einen Arbeitsblock passen; sehr
+                # lange Abschnitte werden über die Lenkzeitgrenze unterbrochen
+                and remaining + round(service_minutes[node] * 60) <= config.work_limit_s
             ):
                 # Pause vor der Abfahrt, damit Fahrt und nächster Service in den Arbeitsblock passen
                 breaks.append(BreakEvent(position - 1, t, config.break_s))

@@ -408,6 +408,8 @@ class Tour(BaseModel):
     reference_drive_minutes: float
     reference_cost: CostBreakdown
     planned_cost: CostBreakdown
+    # streckenunabhängiger Anteil der Fahrzeugkosten (None: unbekannt, ältere Datenstände)
+    vehicle_fixed_eur: float | None = None
     revenue_eur: float
     load_weight_kg: float
     load_pallets: int

@@ -10,8 +10,8 @@ import { Pill, SimulatedBadge } from "@/components/ui/Pill";
 import { ErrorState, Skeleton } from "@/components/ui/States";
 import { statusLabel } from "@/i18n";
 import { useTms } from "@/lib/tms/data";
-import { ago, fmt } from "@/lib/tms/format";
-import { liveTone } from "@/lib/tms/status";
+import { ago, delayTone, fmt } from "@/lib/tms/format";
+import { TONE_CLASSES, liveTone } from "@/lib/tms/status";
 import { FleetMap, type DevicePoint } from "./FleetMap";
 import { TourDrawer } from "./TourDrawer";
 import { useSelectedTour } from "./TmsDashboard";
@@ -142,9 +142,37 @@ export function LiveMapView() {
                   {row.next_stop ? `${row.next_stop.city} (${fmt.clock(row.next_stop.eta)})` : "–"}
                 </dd>
                 <dt className="text-fg-subtle">ETA Ziel</dt>
-                <dd>{fmt.clock(row.eta_end)}</dd>
+                <dd>
+                  {fmt.clock(row.eta_end)}
+                  {row.forecast && (
+                    <span
+                      className={`ml-1 ${TONE_CLASSES[delayTone(row.forecast.end_delay_minutes)].text}`}
+                    >
+                      (Plan {fmt.clock(row.planned_end)},{" "}
+                      {fmt.delta(row.forecast.end_delay_minutes)})
+                    </span>
+                  )}
+                </dd>
                 <dt className="text-fg-subtle">Verspätung</dt>
-                <dd>{Math.round(row.delay_minutes)} min</dd>
+                <dd className={TONE_CLASSES[delayTone(row.delay_minutes)].text}>
+                  {fmt.delta(row.delay_minutes)}
+                </dd>
+                {row.forecast && row.forecast.source === "gps" && (
+                  <>
+                    <dt className="text-fg-subtle">Restroute</dt>
+                    <dd>ab GPS neu berechnet</dd>
+                  </>
+                )}
+                {row.forecast && row.forecast.state !== "ok" && (
+                  <>
+                    <dt className="text-fg-subtle">Tagesgrenzen</dt>
+                    <dd
+                      className={`font-medium ${row.forecast.state === "violation" ? "text-bad-text" : "text-warn-text"}`}
+                    >
+                      {row.forecast.state === "violation" ? "Überschreitung droht" : "knapp"}
+                    </dd>
+                  </>
+                )}
                 <dt className="text-fg-subtle">Offene Stopps</dt>
                 <dd>{row.stops_total - row.stops_done}</dd>
               </dl>

@@ -67,6 +67,7 @@ class TourPlan:
     planned_cost: CostBreakdown
     reference_cost: CostBreakdown
     notes: list[str] = field(default_factory=list)
+    vehicle_fixed_eur: float = 0.0  # streckenunabhängige Fahrzeugkosten je Einsatztag
 
     @property
     def window_violations(self) -> int:
@@ -103,6 +104,7 @@ class TourPlan:
             reference_drive_minutes=round(self.reference.driving_minutes, 1),
             reference_cost=self.reference_cost,
             planned_cost=self.planned_cost,
+            vehicle_fixed_eur=self.vehicle_fixed_eur,
             revenue_eur=round(sum(o.price_eur for o in orders), 2),
             load_weight_kg=sum(o.weight_kg for o in orders),
             load_pallets=sum(o.pallets for o in orders),
@@ -260,6 +262,7 @@ def plan_tour(
         planned_cost=cost_breakdown(summary, vehicle),
         reference_cost=cost_breakdown(reference, vehicle),
         notes=notes,
+        vehicle_fixed_eur=vehicle.fixed_cost_per_day_eur,
     )
 
 

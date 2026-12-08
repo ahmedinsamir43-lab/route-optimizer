@@ -187,6 +187,21 @@ Straßenentfernung = Luftlinie (Haversine) × Umwegfaktor 1,3. Fahrzeit = Straß
 
 Solange eine Tour simuliert läuft, folgt sie dem Szenario (Abschnitt 5.4). Mit der ersten Rückmeldung aus der Fahrer-App oder einer Szenario-Injektion wird der bisherige Verlauf **eingefroren** und die Tour auf Rückmeldungen umgestellt (`execution_mode = "reported"`). Danach gelten gemeldete Ist-Zeiten; ETA und Verspätung offener Stopps werden aus dem aktuellen Ist-Stand fortgeschrieben. Die Reihenfolge der Meldungen ist erzwungen (Depotabfahrt → Ankunft → Zustellung oder Nichtzustellung → nächster Stopp → Rückkehr zum Depot).
 
+### 5.3b Neuberechnung ab GPS-Position und Prognose
+
+**Restplan ab GPS-Position** (`_gps_rest`, `backend/app/tms/execution.py`): Ist eine gemeldete Tour unterwegs zum nächsten offenen Stopp und liegt eine GPS-Position nach der letzten Abfahrt vor, wird der Restplan neu berechnet. Erster Abschnitt: Luftlinie Position → nächster Stopp × Umwegfaktor bei planmäßiger Durchschnittsgeschwindigkeit der Tour; weitere Abschnitte: Planwerte. `app.timeplan.simulate` fügt die Pausen nach denselben Regeln wie die Planung ein (4 h Lenkzeit, 5:15 h Arbeitszeit). Ausgangspunkt sind die geschätzte Lenk- und Arbeitszeit seit der letzten Pause (`TimeConfig.initial_drive_s`, `initial_work_s`; letzte Pause = gemeldetes Pausenende oder Ende einer zurückliegenden Planpause). Die Reihenfolge bleibt unverändert, die Planzeiten bleiben Bezugsgröße für die Verspätung. Eine geänderte Reihenfolge ist eine operative Änderung und entsteht nur als Vorschlag (*Tour neu optimieren*). Ein Abschnitt, der allein länger als der Arbeitsblock ist, löst keine Pause vor der Abfahrt aus, sondern wird an der Lenkzeitgrenze unterbrochen.
+
+**Prognose** (`Forecast`, `_complete_forecast`) für jede Tour in Ausführung:
+
+- Mehrstrecke = (Luftlinie letzter Stopp → Position + Position → nächster Stopp) × Umwegfaktor − geplanter Abschnitt; das ist eine Untergrenze. In der Simulation gilt Mehrstrecke = Strecke × (Kostenfaktor − 1).
+- Tourende-Abweichung = prognostiziertes Tourende − geplantes Tourende.
+- Arbeitszeit = Einsatz (Tourstart bis prognostiziertes Tourende) − Pausen; Mehrarbeitszeit = max(0; Arbeitszeit − Plan-Arbeitszeit).
+- Tageslenkzeit = geplante Abschnitte bis zum letzten Stopp + seit Abfahrt verstrichene Zeit + prognostizierte Restlenkzeit.
+- Mehrkosten = Kraftstoff, Maut und streckenabhängige Fahrzeugkosten × Mehrstrecke / Planstrecke (die Tagesfixkosten `Tour.vehicle_fixed_eur` bleiben unverändert) + Personal = Mehrarbeitszeit × Stundensatz.
+- Tagesgrenzen (Hinweis / Verstoß): Tageslenkzeit 9 h / 10 h (Art. 6 Abs. 1 VO (EG) 561/2006), Arbeitszeit 9,5 h / 10 h (§ 3, § 21a ArbZG), Einsatzzeit 13 h / 15 h (Art. 8: tägliche Ruhezeit 11 h bzw. reduziert 9 h binnen 24 h). Ein Verstoß setzt das Ereignis `duty_overrun` (Tour *kritisch*), ein Hinweis `duty_risk` (Tour *gefährdet*).
+
+Bezug ist die einzelne Tour; im Dienstplan fährt jeder Fahrer eine Tour je Tag. Weitere Arbeitszeiten desselben Tages (z. B. eine zweite Tour) fließen nicht ein. Alle Werte sind Schätzungen, kein Tachographennachweis. Die Hinweisschwelle 9,5 h Arbeitszeit ist eine Annahme für einen Vorlauf von 30 min **[Annahme]**.
+
 ### 5.4 Live-Auswertung
 
 Eine Szenarioverspätung `D_final` wird über die Tour gestreckt: Plan-Zeitpunkt τ und reale Zeit t stehen im Verhältnis t = τ · (1 + D_final / D_plan). Daraus folgen Position (Interpolation zwischen Stopps), Fortschritt, Verspätung und ETA (Plan + aktuelle Verspätung). Ereignisse (Halt, Panne, Signalverlust) wirken ab einem Anteil `event_at_share` der Tourdauer; fiele ein Halt in eine geplante Fahrtunterbrechung, wird er an deren Ende verschoben, damit die Pause zusammenhängend bleibt. In eine laufende Tour eingespielte Ereignisse treten rund 15 s nach dem Einspielen ein (`SCENARIO_LEAD_MINUTES`).
@@ -225,6 +240,7 @@ Alle Kennzahlen werden je Abruf aus dem aktuellen Simulationszeitpunkt berechnet
 - Personal = Einsatzzeit × Stundenlohn (25 €/h).
 - Maut = km × Mautsatz des Typs.
 - Fahrzeug = km × variable Kosten je km + Tagesfixkosten.
+- Mehrkosten laufender Touren: siehe Abschnitt 5.3b (Ist/Prognose − Plan je Kostenart).
 
 Diese Werte sind Planungsannahmen **[Quelle erforderlich: aktuelle Kostensätze, z. B. BGL-Kostenentwicklung, ADAC-Kraftstoffpreise, BFStrMG-Mautsätze]**.
 
@@ -245,6 +261,8 @@ Diese Werte sind Planungsannahmen **[Quelle erforderlich: aktuelle Kostensätze,
 | Kein GPS-Signal > 10 min | Warnung | Fahrer kontaktieren |
 | Routenabweichung ≥ 25 km bzw. ≥ 40 % der Teilstrecke (GPS) | kritisch | Fahrer kontaktieren, Reihenfolge ab aktueller Position prüfen |
 | Routenabweichung ≥ 10 km bzw. ≥ 20 % der Teilstrecke (GPS) | Warnung | Fahrer kontaktieren |
+| Voraussichtliche Überschreitung einer Tagesgrenze (Lenkzeit > 10 h, Arbeitszeit > 10 h, Einsatzzeit > 15 h) | kritisch | Fahrer kontaktieren, Restplan neu optimieren bzw. Stopps abgeben, Kunden informieren |
+| Tagesgrenze knapp (Lenkzeit > 9 h, Arbeitszeit > 9,5 h, Einsatzzeit > 13 h) | Warnung | wie oben |
 | Ungeplanter Halt | Warnung | Fahrer kontaktieren |
 | Restlenkzeit bis Pause < 45 min | Warnung | Pause einplanen |
 | Dringender Auftrag ungeplant | Warnung | Auftrag einplanen |
@@ -299,6 +317,7 @@ Alle Endpunkte liegen unter `/api/tms` und verlangen – außer `auth/config`, `
 | Gerätekopplung | `POST auth/pair`, `GET auth/pair/{code}` (Stand: offen, eingelöst, abgelaufen), `POST drivers/{id}/device/unpair`, `POST drivers/{id}/location/request` | `dispatch` |
 | Nachrichten | `GET messages` (Übersicht je Fahrer), `GET messages/{driver_id}`, `POST messages`, `POST messages/read` | `dispatch` |
 | Lesen | `GET overview`, `tours`, `tours/{id}`, `dispatch`, `orders`, `drivers`, `vehicles`, `customers`, `depots`, `incidents`, `proposals` | `read` |
+| Prognose (in Tourzeile) | `forecast` (Quelle, Mehrstrecke, Tourende-Abweichung, Arbeits-, Lenk- und Einsatzzeit, Prüfungen, Pausen, Restroute, Mehrkosten); je Stopp `contact` und `notified_at`; je Fahrer `end_delay_minutes`, `duty_forecast` | `read` |
 | Finanzen, Analytics | `GET finance`, `GET analytics?period=week\|month\|custom` | `finance` |
 | Aufträge | `POST/PUT orders`, `POST orders/{id}/status`, `POST orders/import`, `GET/POST orders/{id}/notification` | `orders` |
 | Disposition | `POST tours/preview`, `POST tours`, `PATCH tours/{id}`, `POST tours/{id}/orders\|release\|unrelease\|cancel\|resume\|reoptimize\|replacement`, `POST dispatch/auto-plan`, `POST proposals/{id}/accept\|reject` | `dispatch` |
@@ -335,6 +354,7 @@ Rechte je Rolle: Administrator alle; Disponent alle außer Einstellungen, Benutz
 5. Das Kostenmodell kennt keine Gemeinkosten, keine Zuschläge und keine Wartezeitvergütung.
 6. Nicht umgesetzt: API-Kostenmanagement (bewusst ausgenommen), Versand von Benachrichtigungen, PDF-Berichte, CO₂-Bilanzierung, englische Oberfläche, Anmeldung über einen Identitätsanbieter (OIDC).
 9. Demo: Feiertage, Urlaubsplanung und Krankheit werden im Dienstplan nicht berücksichtigt (Ausnahme: der Frankfurter Springer ist im Urlaub); der Springer ist nicht in den Dienstplan eingebunden. Die Standzeit bei Pannen (75 min) und die Begrenzung der Verspätung auf 12 % der Tourdauer sind Modellannahmen. Der Dienstplan sichert die Ruhezeiten nur für die simulierten Touren; vom Disponenten zusätzlich angelegte Touren prüft die Tourbildung nicht gegen die Ruhezeiten des Fahrers. Die Einhaltung der Lenk- und Ruhezeiten ist damit nur innerhalb des Modells gezeigt **[rechtliche Prüfung erforderlich]**. Um Mitternacht übernimmt jede Sandbox die Touren des neuen Tages (Abschnitt 5.3). Die Gerätekennung ist an den lokalen Speicher gebunden; nach dem Löschen der App-Daten gilt das Handy als neues Gerät. Die Gerätebindung verhindert keine Anmeldung mit Benutzerkonto auf mehreren Geräten.
+10. Die Neuberechnung ab GPS-Position beruht auf Luftlinie × Umwegfaktor und der planmäßigen Durchschnittsgeschwindigkeit, ohne Straßennetz und Verkehrslage. Die Mehrstrecke ist eine Untergrenze (Umweg über die aktuelle Position). Die Prognose der Tagesgrenzen betrachtet nur die jeweilige Tour. Die Kundenbenachrichtigung erstellt nur einen Textvorschlag und vermerkt den Versand; sie versendet nichts.
 7. Adresssuche über Nominatim unterliegt dessen Nutzungsrichtlinie (höchstens 1 Anfrage je Sekunde, keine Massenabfragen); für größere Auftragsimporte sind Koordinaten mitzuliefern.
 
 ---

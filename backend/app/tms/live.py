@@ -70,6 +70,44 @@ class StopState:
 
 
 @dataclass
+class DutyCheck:
+    """Prognose einer Tages-Grenze (Lenkzeit, Arbeitszeit, Einsatzzeit) für die Tour."""
+
+    key: str  # drive | work | shift
+    label: str
+    minutes: float  # prognostizierter Wert
+    limit: float  # gesetzliche Grenze (Verstoß darüber)
+    warn: float  # Hinweis ab diesem Wert
+    state: str  # ok | warning | violation
+    basis: str  # Rechtsgrundlage bzw. Erläuterung
+
+
+@dataclass
+class Forecast:
+    """Auswirkungen des aktuellen Verlaufs auf Restplan, Kosten und Tagesgrenzen."""
+
+    source: str  # gps: Restplan ab GPS-Position neu berechnet | plan: Fortschreibung
+    extra_km: float  # Mehrstrecke ggü. Plan (Schätzung)
+    extra_drive_minutes: float
+    end_delay_minutes: float  # prognostiziertes Tourende - geplantes Tourende
+    planned_work_minutes: float
+    work_minutes: float
+    drive_minutes: float
+    shift_minutes: float
+    extra_work_minutes: float
+    break_minutes: float = 0.0  # Pausen insgesamt (zurückliegend und prognostiziert)
+    checks: list[DutyCheck] = field(default_factory=list)
+    breaks: list[tuple[datetime, float]] = field(default_factory=list)  # prognostiziert
+    path: list[Point] = field(default_factory=list)  # Restroute ab Position (Luftlinie)
+    extra_cost: CostBreakdown | None = None
+
+    @property
+    def state(self) -> str:
+        states = {c.state for c in self.checks}
+        return "violation" if "violation" in states else "warning" if "warning" in states else "ok"
+
+
+@dataclass
 class TourLive:
     tour: Tour
     at: datetime
@@ -97,6 +135,7 @@ class TourLive:
     off_route_km: float | None = None  # Abstand der GPS-Position von der Planstrecke
     since_break_minutes: float = 0.0
     resume_at: datetime | None = None  # Weiterfahrt nach Panne (Stillstand)
+    forecast: Forecast | None = None
 
     @property
     def window_violations(self) -> int:
@@ -547,12 +586,14 @@ def classify(
         delay >= config.critical_delay_minutes
         or any(s.window_state == "late" for s in stops)
         or "off_route" in events
+        or "duty_overrun" in events
     ):
         return LiveState.CRITICAL
     if (
         delay >= config.risk_delay_minutes
         or any(s.window_state == "risk" for s in stops)
         or "route_deviation" in events
+        or "duty_risk" in events
     ):
         return LiveState.RISK
     return LiveState.EN_ROUTE

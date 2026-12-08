@@ -10,7 +10,7 @@ from .dataset import Dataset
 from .devices import DeviceRegistry
 from .domain import DriverStatus, LiveState, OrderStatus, Tour, TourStatus, VehicleAvailability
 from .geo import nearest
-from .live import StopState, TourLive
+from .live import Forecast, StopState, TourLive
 from .reference_data import all_places
 
 _PLACES = all_places()
@@ -30,9 +30,44 @@ def tour_status(live: TourLive) -> str:
     return live.phase
 
 
+def forecast_view(fc: Forecast | None) -> dict[str, object] | None:
+    """Prognose der laufenden Tour: Mehrstrecke, Mehrkosten, Tagesgrenzen."""
+    if fc is None:
+        return None
+    return {
+        "source": fc.source,
+        "extra_km": fc.extra_km,
+        "extra_drive_minutes": fc.extra_drive_minutes,
+        "end_delay_minutes": fc.end_delay_minutes,
+        "planned_work_minutes": fc.planned_work_minutes,
+        "work_minutes": fc.work_minutes,
+        "extra_work_minutes": fc.extra_work_minutes,
+        "drive_minutes": fc.drive_minutes,
+        "shift_minutes": fc.shift_minutes,
+        "break_minutes": fc.break_minutes,
+        "state": fc.state,
+        "checks": [
+            {
+                "key": c.key,
+                "label": c.label,
+                "minutes": c.minutes,
+                "limit": c.limit,
+                "warn": c.warn,
+                "state": c.state,
+                "basis": c.basis,
+            }
+            for c in fc.checks
+        ],
+        "breaks": [{"start": _iso(at), "minutes": round(m, 1)} for at, m in fc.breaks],
+        "path": [_pt(p) for p in fc.path],
+        "extra_cost": fc.extra_cost.model_dump() if fc.extra_cost else None,
+    }
+
+
 def stop_view(s: StopState, ds: Dataset) -> dict[str, object]:
     order = ds.orders.get(s.order_id or "")
     customer = ds.customers.get(order.customer_id) if order else None
+    notified = [h.at for h in order.history if h.status == "notified"] if order else []
     return {
         "sequence": s.sequence,
         "kind": s.kind,
@@ -52,6 +87,16 @@ def stop_view(s: StopState, ds: Dataset) -> dict[str, object]:
         "state": s.state,
         "delay_minutes": s.delay_minutes,
         "window_state": s.window_state,
+        "contact": (
+            {
+                "name": customer.contact_name,
+                "phone": customer.phone,
+                "email": customer.email,
+            }
+            if customer
+            else None
+        ),
+        "notified_at": _iso(max(notified)) if notified else None,
     }
 
 
@@ -128,6 +173,7 @@ def tour_row(live: TourLive, ds: Dataset) -> dict[str, object]:
         "off_route_km": live.off_route_km,
         "resume_at": _iso(live.resume_at),
         "service_date": t.service_date.isoformat(),
+        "forecast": forecast_view(live.forecast),
     }
 
 
@@ -275,6 +321,22 @@ def driver_rows(
                 "state": lv.state.value if lv else None,
                 "progress": lv.progress if lv else None,
                 "eta_end": _iso(lv.eta_end) if lv else None,
+                "planned_end": _iso(lv.tour.planned_end) if lv else None,
+                "delay_minutes": lv.delay_minutes if lv else None,
+                "end_delay_minutes": (
+                    lv.forecast.end_delay_minutes if lv and lv.forecast else None
+                ),
+                "duty_forecast": (
+                    {
+                        "state": lv.forecast.state,
+                        "work_minutes": lv.forecast.work_minutes,
+                        "drive_minutes": lv.forecast.drive_minutes,
+                        "shift_minutes": lv.forecast.shift_minutes,
+                        "exceeded": [c.label for c in lv.forecast.checks if c.state != "ok"],
+                    }
+                    if lv and lv.forecast
+                    else None
+                ),
                 "position": position,
                 "place": place,
                 "last_update": _iso(lv.last_update) if lv else None,

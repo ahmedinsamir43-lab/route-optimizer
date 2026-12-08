@@ -236,6 +236,27 @@ export function FleetMap({
           { color, weight: isSelected ? 5 : 3.5, opacity: dim ? 0.25 : 0.95 },
         ).addTo(layer);
       }
+      // Neu berechnete Restroute ab GPS-Position (nur bei Abweichung von der Planstrecke)
+      const fc = tour.forecast;
+      if (
+        fc?.source === "gps" &&
+        fc.path.length > 1 &&
+        tour.events.includes("route_deviation") &&
+        !dim
+      ) {
+        L.polyline(
+          fc.path.map((p) => [p.lat, p.lng] as [number, number]),
+          { color: "#8b5cf6", weight: isSelected ? 3.5 : 2.5, opacity: 0.9, dashArray: "2 7" },
+        )
+          .bindTooltip(
+            `Neu berechnete Restroute ab GPS-Position (${escapeHtml(tour.number)})<br/>` +
+              `Tourende ${fmt.clock(tour.eta_end)} · ${escapeHtml(fmt.delta(fc.end_delay_minutes))} ggü. Plan` +
+              `<br/>Mehrstrecke ca. ${escapeHtml(fmt.km(fc.extra_km))} (Luftlinie × Umwegfaktor)`,
+            { sticky: true },
+          )
+          .addTo(layer);
+        if (isSelected) for (const p of fc.path) bounds.extend([p.lat, p.lng]);
+      }
       if (tour.status === "assigned") continue;
       const marker = L.marker([tour.position.lat, tour.position.lng], {
         icon: vehicleIcon(
@@ -275,7 +296,7 @@ export function FleetMap({
           .bindTooltip(
             `${escapeHtml(s.customer ?? s.name)}<br/>${escapeHtml(s.city)} · Plan ${fmt.clock(
               s.planned_arrival,
-            )}${s.arrival ? ` · ${s.state === "open" ? "ETA" : "Ist"} ${fmt.clock(s.arrival)}` : ""}`,
+            )}${s.arrival ? ` · ${s.state === "open" ? "ETA" : "Ist"} ${fmt.clock(s.arrival)} (${escapeHtml(fmt.delta(s.delay_minutes))})` : ""}`,
           )
           .addTo(layer);
       });
@@ -286,6 +307,7 @@ export function FleetMap({
           selected.planned_path.map((p) => [p.lat, p.lng] as [number, number]),
         );
         b.extend([selected.position.lat, selected.position.lng]);
+        for (const p of selected.forecast?.path ?? []) b.extend([p.lat, p.lng]);
         map.fitBounds(b, { padding: [48, 48], maxZoom: 11 });
       } else if (bounds.isValid()) {
         map.fitBounds(bounds, { padding: [36, 36], maxZoom: 9 });

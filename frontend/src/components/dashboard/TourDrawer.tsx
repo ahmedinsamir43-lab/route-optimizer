@@ -2,15 +2,19 @@
 
 import {
   AlertOctagon,
+  BellRing,
   ExternalLink,
   MapPin,
   MessageSquare,
+  Phone,
   Route as RouteIcon,
   Satellite,
 } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 
+import { TourForecast } from "@/components/dashboard/TourForecast";
+import { CustomerNotice } from "@/components/tms/CustomerNotice";
 import { MessageDialog } from "@/components/tms/Messages";
 import { Drawer } from "@/components/ui/Overlay";
 import { TourActions } from "@/components/tms/TourActions";
@@ -19,10 +23,20 @@ import { Progress } from "@/components/ui/Progress";
 import { ErrorState, Skeleton } from "@/components/ui/States";
 import { statusLabel } from "@/i18n";
 import { fetchTour } from "@/lib/tms/api";
-import { fmt } from "@/lib/tms/format";
+import { delayTone, fmt } from "@/lib/tms/format";
 import { storePrefill } from "@/lib/tms/prefill";
-import { liveTone, windowTone } from "@/lib/tms/status";
-import type { CostBreakdown, TourDetail, TourRow } from "@/lib/tms/types";
+import { useSession } from "@/lib/tms/session";
+import { TONE_CLASSES, liveTone, windowTone } from "@/lib/tms/status";
+import type { CostBreakdown, TourDetail, TourRow, TourStopView } from "@/lib/tms/types";
+
+/** Stopp mit Verspätung: Kunde sollte informiert werden. */
+function needsNotice(s: TourStopView): boolean {
+  return (
+    s.kind === "delivery" &&
+    (s.state === "open" || s.state === "current") &&
+    (s.window_state === "late" || s.window_state === "risk" || s.delay_minutes >= 15)
+  );
+}
 
 function Stat({ label, value, hint }: { label: string; value: React.ReactNode; hint?: string }) {
   return (
@@ -58,6 +72,8 @@ export function TourDrawer({
   const [attempt, setAttempt] = useState(0);
   const [allStops, setAllStops] = useState(false);
   const [chat, setChat] = useState(false);
+  const [notice, setNotice] = useState<TourStopView | null>(null);
+  const { can } = useSession();
   const id = row?.id ?? null;
 
   useEffect(() => {
@@ -125,9 +141,21 @@ export function TourDrawer({
           <Stat
             label="ETA"
             value={t.status === "aborted" ? "offen" : fmt.clock(t.eta_end)}
-            hint="ETA = Plan-Ankunft + aktuelle Verspätung (Fortschreibung)"
+            hint={
+              t.forecast?.source === "gps"
+                ? "ETA aus Restroute ab GPS-Position neu berechnet (inkl. Pausen)"
+                : "ETA = Plan-Ankunft + aktuelle Verspätung (Fortschreibung)"
+            }
           />
-          <Stat label="Verspätung" value={`${Math.round(t.delay_minutes)} min`} />
+          <Stat
+            label="Verspätung"
+            value={
+              <span className={TONE_CLASSES[delayTone(t.delay_minutes)].text}>
+                {fmt.delta(t.delay_minutes)}
+              </span>
+            }
+            hint="Abweichung des nächsten offenen Stopps von der Planankunft"
+          />
           <Stat label="Strecke (Plan)" value={fmt.km(t.distance_km)} />
           <Stat label="Gefahren" value={fmt.km(t.driven_km)} />
           <Stat
@@ -145,6 +173,8 @@ export function TourDrawer({
           Lenkzeiten sind geschätzt (Planung und simulierter Verlauf). GPS-Daten ersetzen keine
           Tachographendaten und sind kein rechtsverbindlicher Nachweis.
         </p>
+
+        <TourForecast tour={t} />
 
         <section>
           <div className="mb-2 flex items-center gap-2">
@@ -195,7 +225,17 @@ export function TourDrawer({
                     {s.arrival && (
                       <>
                         {" · "}
-                        {s.state === "open" ? "ETA" : "Ist"} {fmt.clock(s.arrival)}
+                        {s.state === "open"
+                          ? t.forecast?.source === "gps"
+                            ? "ETA neu"
+                            : "ETA"
+                          : "Ist"}{" "}
+                        {fmt.clock(s.arrival)}{" "}
+                        <span
+                          className={`font-medium ${TONE_CLASSES[delayTone(s.delay_minutes, s.window_state === "late")].text}`}
+                        >
+                          ({fmt.delta(s.delay_minutes)})
+                        </span>
                       </>
                     )}
                     {s.window_start && s.window_end && (
@@ -205,12 +245,43 @@ export function TourDrawer({
                     )}
                     {s.order_number && <> · {s.order_number}</>}
                   </p>
+                  {needsNotice(s) && (
+                    <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+                      <span className="text-fg-subtle">
+                        {s.contact?.name ?? "Ansprechpartner nicht hinterlegt"}
+                      </span>
+                      {s.contact?.phone && (
+                        <a
+                          href={`tel:${s.contact.phone}`}
+                          className="inline-flex items-center gap-1 text-accent-text hover:underline"
+                        >
+                          <Phone className="h-3.5 w-3.5" aria-hidden /> {s.contact.phone}
+                        </a>
+                      )}
+                      {can("orders") && s.order_id && (
+                        <button
+                          type="button"
+                          onClick={() => setNotice(s)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-line-strong px-2 py-0.5 font-medium text-fg hover:bg-surface-2"
+                        >
+                          <BellRing className="h-3.5 w-3.5" aria-hidden /> Verspätung avisieren
+                        </button>
+                      )}
+                      {s.notified_at && (
+                        <span className="text-good-text">
+                          avisiert {fmt.dateTime(s.notified_at)}
+                        </span>
+                      )}
+                    </div>
+                  )}
                 </li>
               ))}
           </ol>
           {d && d.breaks.length > 0 && (
             <p className="text-xs text-fg-subtle">
-              Geplante Lenkzeitunterbrechungen:{" "}
+              {t.forecast?.source === "gps"
+                ? "Lenkzeitunterbrechungen laut ursprünglichem Plan:"
+                : "Geplante Lenkzeitunterbrechungen:"}{" "}
               {d.breaks
                 .map((b) => `${fmt.clock(b.start)} (${Math.round(b.minutes)} min)`)
                 .join(", ")}
@@ -331,6 +402,14 @@ export function TourDrawer({
         </section>
       </div>
       <MessageDialog driver={chat && t.driver ? t.driver : null} onClose={() => setChat(false)} />
+      {notice?.order_id && (
+        <CustomerNotice
+          orderId={notice.order_id}
+          orderNumber={notice.order_number ?? notice.order_id}
+          onClose={() => setNotice(null)}
+          onSent={() => setAttempt((a) => a + 1)}
+        />
+      )}
     </Drawer>
   );
 }
@@ -342,11 +421,13 @@ const EVENT_TEXT: Record<string, string> = {
   breakdown: "Panne – Fahrzeug steht",
   unplanned_stop: "ungeplanter Halt",
   not_started: "Tour nicht gestartet",
+  duty_overrun: "voraussichtliche Arbeitszeitüberschreitung",
 };
 
 /** Live-Status: Position, Abweichung, nächster Stopp mit ETA, Kontakt. */
 function LiveBox({ tour: t, onMessage }: { tour: TourRow; onMessage?: () => void }) {
   const next = t.next_stop;
+  const nextStop = t.stops.find((s) => s.state === "open" || s.state === "current") ?? null;
   const remaining = t.stops.filter((s) => s.kind === "delivery" && s.state !== "done").length;
   const reasons = t.events.filter(
     (e) => e in EVENT_TEXT && !(e === "route_deviation" && t.events.includes("off_route")),
@@ -366,8 +447,13 @@ function LiveBox({ tour: t, onMessage }: { tour: TourRow; onMessage?: () => void
       {reasons.length > 0 && (
         <p className="flex items-center gap-1.5 text-sm font-semibold text-bad-text">
           <AlertOctagon className="h-4 w-4" aria-hidden />
-          {reasons.map((e) => EVENT_TEXT[e]).join(" · ")}
-          {t.off_route_km ? ` (${Math.round(t.off_route_km)} km)` : ""}
+          {reasons
+            .map((e) =>
+              (e === "off_route" || e === "route_deviation") && t.off_route_km
+                ? `${EVENT_TEXT[e]} (${Math.round(t.off_route_km)} km)`
+                : EVENT_TEXT[e],
+            )
+            .join(" · ")}
           {t.resume_at ? ` · Weiterfahrt ca. ${fmt.clock(t.resume_at)}` : ""}
         </p>
       )}
@@ -378,12 +464,28 @@ function LiveBox({ tour: t, onMessage }: { tour: TourRow; onMessage?: () => void
         </div>
         <div>
           <dt className="text-fg-subtle">ETA nächster Stopp</dt>
-          <dd className="font-medium text-fg tabular-nums">{fmt.clock(next?.eta ?? null)}</dd>
+          <dd className="font-medium text-fg tabular-nums">
+            {fmt.clock(next?.eta ?? null)}
+            {nextStop && nextStop.arrival && (
+              <span
+                className={`ml-1 text-[11px] ${TONE_CLASSES[delayTone(nextStop.delay_minutes, nextStop.window_state === "late")].text}`}
+              >
+                ({fmt.delta(nextStop.delay_minutes)}, Plan {fmt.clock(nextStop.planned_arrival)})
+              </span>
+            )}
+          </dd>
         </div>
         <div>
           <dt className="text-fg-subtle">ETA Tourende</dt>
           <dd className="font-medium text-fg tabular-nums">
             {t.status === "aborted" ? "offen" : fmt.clock(t.eta_end)}
+            {t.forecast && (
+              <span
+                className={`ml-1 text-[11px] ${TONE_CLASSES[delayTone(t.forecast.end_delay_minutes)].text}`}
+              >
+                ({fmt.delta(t.forecast.end_delay_minutes)})
+              </span>
+            )}
           </dd>
         </div>
         <div>

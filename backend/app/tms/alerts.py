@@ -233,6 +233,44 @@ def detect(
                     ],
                 )
             )
+        fc = live.forecast
+        if fc is not None and fc.state != "ok":
+            exceeded = [c for c in fc.checks if c.state != "ok"]
+            parts = ", ".join(
+                f"{c.label} {c.minutes / 60:.1f} h (Grenze {c.limit / 60:.0f} h)".replace(".", ",")
+                for c in exceeded
+            )
+            over = fc.state == "violation"
+            events.append(
+                _event(
+                    "duty_forecast",
+                    Severity.CRITICAL if over else Severity.WARNING,
+                    "Voraussichtliche Arbeitszeitüberschreitung"
+                    if over
+                    else "Arbeitszeit wird knapp",
+                    f"{who}: Prognose bis Tourende ({_hhmm(live.eta_end)} Uhr) – {parts}. "
+                    "Schätzung ohne Tachographendaten.",
+                    now,
+                    live,
+                    [
+                        _rec(
+                            "contact_driver",
+                            "Fahrer kontaktieren",
+                            "Pausen, Restfahrt und Ablösung abstimmen",
+                        ),
+                        _rec(
+                            "reoptimize",
+                            "Restplan neu optimieren",
+                            "Reihenfolge ab aktueller Position bzw. Stopps an andere Tour abgeben",
+                        ),
+                        _rec(
+                            "notify_customer",
+                            "Betroffene Kunden informieren",
+                            "Verspätete Zustellungen avisieren",
+                        ),
+                    ],
+                )
+            )
         if "unplanned_stop" in live.events:
             events.append(
                 _event(

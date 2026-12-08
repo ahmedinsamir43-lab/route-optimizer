@@ -488,6 +488,19 @@ def test_driver_app_flow(client: TestClient) -> None:
     assert orders[second]["planning_status"] == "open" and orders[second]["tour_id"] is None
     tour = client.get(f"/api/tms/tours/{tid}", headers=h(dispatcher)).json()["tour"]
     assert tour["execution_mode"] == "reported" and tour["position_source"] == "gps"
+    # Prognose ab GPS-Position: Restroute, Mehrkosten, Tagesgrenzen, Kundenkontakt
+    fc = tour["forecast"]
+    assert fc["source"] == "gps" and fc["path"][0] == {"lat": 50.9, "lng": 7.0}
+    assert {c["key"] for c in fc["checks"]} == {"drive", "work", "shift"}
+    assert set(fc["extra_cost"]) >= {"fuel_eur", "labor_eur", "total_eur"}
+    stop = next(s for s in tour["stops"] if s["kind"] == "delivery" and s["state"] == "open")
+    assert stop["contact"] is not None and "phone" in stop["contact"]
+    drivers = client.get("/api/tms/drivers", headers=h(dispatcher)).json()["drivers"]
+    row = next(d for d in drivers if d["tour_id"] == tid)
+    assert row["end_delay_minutes"] == fc["end_delay_minutes"]
+    assert row["duty_forecast"]["state"] == fc["state"]
+    draft = client.get(f"/api/tms/orders/{stop['order_id']}/notification", headers=h(dispatcher))
+    assert draft.status_code == 200 and draft.json()["planned_arrival"]
     # Pannenmeldung erzeugt ein kritisches Ereignis; die Tour läuft weiter (kein Abbruch)
     r = client.post(
         f"/api/tms/driver/tours/{tid}/incident",
