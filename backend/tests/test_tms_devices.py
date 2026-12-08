@@ -211,3 +211,42 @@ def test_binding_adopted_by_fresh_sandbox(client: TestClient, runtime: Runtime) 
     ws = runtime.demo._sandboxes[sid]
     assert ws.dataset.drivers[did].device is not None
     assert ws.dataset.drivers[did].device.device_id == phone
+
+
+def test_device_location_and_request(client: TestClient) -> None:
+    """Standortfreigabe direkt nach der Kopplung, Standortanfrage der Disposition."""
+    hd = _demo(client)
+    client.post("/api/tms/sim", headers=hd, json={"action": "pause"})
+    overview = client.get("/api/tms/overview", headers=hd).json()
+    running = next(t for t in overview["tours"] if t["status"] == "in_progress")
+    busy = {t["driver"]["id"] for t in overview["tours"] if t["driver"]}
+    idle = next(d["id"] for d in overview["drivers"] if d["id"] not in busy)
+
+    # Fahrer ohne laufende Tour: Gerätestandort nur im Gerätestatus
+    hdr = _pair(client, hd, idle, "phone-" + secrets.token_hex(8))
+    assert client.post(f"/api/tms/drivers/{idle}/location/request", headers=hdr).status_code == 403
+    r = client.post(f"/api/tms/drivers/{idle}/location/request", headers=hd)
+    assert r.status_code == 200, r.text
+    status = client.get("/api/tms/driver/status", headers=hdr).json()
+    assert status["location_request"] and status["unread"] == 0
+    r = client.post(
+        "/api/tms/driver/location", headers=hdr, json={"lat": 50.94, "lng": 6.96, "accuracy_m": 12}
+    )
+    assert r.status_code == 200 and r.json()["tour_id"] is None
+    assert client.get("/api/tms/driver/status", headers=hdr).json()["location_request"] is None
+    device = _device(client.get("/api/tms/overview", headers=hd).json()["drivers"], idle)
+    assert device["position"]["lat"] == 50.94 and device["gps_active"] is True
+
+    # Fahrer mit laufender Tour: Position wird zur Positionsmeldung der Tour
+    did = running["driver"]["id"]
+    hdr = _pair(client, hd, did, "phone-" + secrets.token_hex(8))
+    r = client.post("/api/tms/driver/location", headers=hdr, json={"lat": 50.9, "lng": 7.0})
+    assert r.status_code == 200 and r.json()["tour_id"] == running["id"]
+    tour = client.get(f"/api/tms/tours/{running['id']}", headers=hd).json()["tour"]
+    assert tour["position_source"] == "gps"
+
+    # ohne gekoppeltes Gerät keine Anfrage; Disposition darf keinen Gerätestandort senden
+    other = next(d["id"] for d in overview["drivers"] if d["id"] not in (idle, did))
+    assert client.post(f"/api/tms/drivers/{other}/location/request", headers=hd).status_code == 409
+    r = client.post("/api/tms/driver/location", headers=hd, json={"lat": 50.0, "lng": 7.0})
+    assert r.status_code == 403

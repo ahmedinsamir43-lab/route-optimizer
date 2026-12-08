@@ -38,9 +38,13 @@ def dataset(runtime: Runtime):  # noqa: ANN201
 
 def test_dataset_size(dataset) -> None:  # noqa: ANN001
     assert len(dataset.depots) == 2
-    assert len(dataset.vehicles) == 12
-    assert len(dataset.drivers) == 10
-    assert len(dataset.tours) == 8  # Schichtbetrieb: vier Abfahrten je Depot
+    assert len(dataset.vehicles) == 14
+    # je Depot neun Schichtfahrer im rollierenden Dienstplan und ein Springer
+    assert len(dataset.drivers) == 20
+    # Schichtbetrieb: sechs Abfahrten je Depot, dazu Touren vom Vorabend über Mitternacht
+    today = [t for t in dataset.tours.values() if t.planned_start.date() == DAY]
+    overnight = [t for t in dataset.tours.values() if t.planned_start.date() < DAY]
+    assert len(today) >= 12 and overnight
     assert len(dataset.orders) == sum(len(t.stops) - 2 for t in dataset.tours.values()) + 12
     assert dataset.source == "demo"
     assert len(dataset.history_tours) > 100
@@ -74,11 +78,17 @@ def test_capacity_and_license(dataset) -> None:  # noqa: ANN001
         assert vehicle.type.license_class in driver.license_classes
 
 
-def test_one_tour_per_driver_and_vehicle_today(dataset) -> None:  # noqa: ANN001
-    drivers = [t.driver_id for t in dataset.tours.values()]
-    vehicles = [t.vehicle_id for t in dataset.tours.values()]
-    assert len(drivers) == len(set(drivers))
-    assert len(vehicles) == len(set(vehicles))
+def test_no_overlap_per_driver_and_vehicle(dataset) -> None:  # noqa: ANN001
+    """Fahrer: mindestens 11 h Ruhezeit zwischen zwei Touren (§ 5 ArbZG); Fahrzeug: keine
+    Überschneidung."""
+    for key, gap in (("driver_id", timedelta(hours=11)), ("vehicle_id", timedelta(0))):
+        by: dict[str, list] = {}
+        for t in dataset.tours.values():
+            by.setdefault(getattr(t, key), []).append(t)
+        for tours in by.values():
+            tours.sort(key=lambda t: t.planned_start)
+            for a, b in zip(tours, tours[1:], strict=False):
+                assert b.planned_start - a.planned_end >= gap, (a.number, b.number)
 
 
 def test_deterministic() -> None:
@@ -141,11 +151,21 @@ def test_breakdown_and_gps_scenarios(dataset, runtime) -> None:  # noqa: ANN001
     cfg = runtime.config
     base = next(t for t in dataset.tours.values() if len(t.stops) >= 4)
     duration = base.planned_end - base.planned_start
-    broken = base.model_copy(update={"scenario": Scenario(kind="breakdown", event_at_share=0.3)})
-    live = evaluate(broken, base.planned_start + duration * 0.8, cfg)
-    assert live.phase == "aborted" and live.state == LiveState.CRITICAL
-    assert "breakdown" in live.events
-    assert any(s.state == "blocked" for s in live.stops)
+    broken = base.model_copy(
+        update={"scenario": Scenario(kind="breakdown", event_at_share=0.3, event_minutes=60)}
+    )
+    # Panne: Fahrzeug steht, Tour bleibt in Ausführung (kein Abbruch), Weiterfahrt geplant
+    standing = evaluate(broken, base.planned_start + duration * 0.3 + timedelta(minutes=20), cfg)
+    assert standing.phase == "in_progress" and standing.state == LiveState.CRITICAL
+    assert "breakdown" in standing.events and standing.resume_at is not None
+    assert standing.eta_end is not None
+    assert all(s.state in ("done", "current", "open") for s in standing.stops)
+    later = evaluate(broken, standing.resume_at + timedelta(minutes=30), cfg)
+    assert later.phase == "in_progress" and "breakdown" not in later.events
+    assert later.progress > standing.progress
+    done = evaluate(broken, base.planned_end + timedelta(hours=2), cfg)
+    assert done.phase == "completed"
+    assert done.delay_minutes == pytest.approx(60, abs=0.5)
     lost = base.model_copy(update={"scenario": Scenario(kind="gps_lost", event_at_share=0.3)})
     live = evaluate(lost, base.planned_start + duration * 0.7, cfg)
     assert not live.gps_ok and live.state == LiveState.NO_SIGNAL
@@ -181,7 +201,12 @@ def test_kpis_are_consistent_with_data(runtime) -> None:  # noqa: ANN001
     assert sorted(kpis["critical_tours"]["context"]["tour_ids"]) == critical
     otd = kpis["on_time_delivery"]["value"]
     assert otd is None or 0 <= otd <= 100
-    saved = sum(t.reference_distance_km - t.distance_km for t in snap.dataset.tours.values())
+    # Kennzahlen des Tages: Touren mit Abfahrt am Tag (Touren vom Vorabend zählen zum Vortag)
+    saved = sum(
+        t.reference_distance_km - t.distance_km
+        for t in snap.dataset.tours.values()
+        if t.planned_start.date() == DAY
+    )
     assert kpis["saved_km"]["value"] == pytest.approx(saved, abs=0.01)
     assert len(kpis["on_time_delivery"]["sparkline"]) == 14
 
@@ -256,7 +281,7 @@ def test_api_overview(api) -> None:  # noqa: ANN001
     assert r.status_code == 200
     body = r.json()
     assert body["meta"]["source"] == "demo" and body["meta"]["simulated"] is True
-    assert len(body["vehicles"]) == 12 and len(body["drivers"]) == 10
+    assert len(body["vehicles"]) == 14 and len(body["drivers"]) == 20
     assert {k["id"] for k in body["kpis"]} >= {"on_time_delivery", "critical_tours"}
     tour_id = body["tours"][0]["id"]
     detail = api.get(f"/api/tms/tours/{tour_id}")

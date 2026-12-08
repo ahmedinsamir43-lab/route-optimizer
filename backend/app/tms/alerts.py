@@ -9,12 +9,17 @@ from __future__ import annotations
 
 from datetime import datetime
 
+from ..timeplan import LOCAL_TZ
 from .config import TmsConfig
 from .dataset import Dataset
 from .domain import OrderStatus, Priority, Severity
 from .live import TourLive
 
 Recommendation = dict[str, str]
+
+
+def _hhmm(at: datetime) -> str:
+    return f"{at.astimezone(LOCAL_TZ):%H:%M}"
 
 
 def _rec(action: str, label: str, reason: str) -> Recommendation:
@@ -87,19 +92,31 @@ def detect(
             continue  # Restaufträge bereits übergeben (Ersatztour)
 
         if "breakdown" in live.events:
+            resume = (
+                f" Weiterfahrt voraussichtlich gegen {_hhmm(live.resume_at)}."
+                if live.resume_at
+                else ""
+            )
+            n_open = len(open_deliveries)
+            rest = (
+                f"{n_open} Zustellung{'en' if n_open != 1 else ''} offen"
+                if n_open
+                else "Alle Zustellungen erledigt, Rückfahrt zum Depot offen"
+            )
             events.append(
                 _event(
                     "breakdown",
                     Severity.CRITICAL,
-                    "Fahrzeugausfall",
-                    f"{who} steht seit dem Ausfall. {len(open_deliveries)} Zustellung(en) offen.",
+                    "Fahrzeugpanne",
+                    f"{who} steht wegen einer Panne (Pannenhilfe vor Ort).{resume} "
+                    f"{rest}; die Tour läuft danach weiter.",
                     now,
                     live,
                     [
                         _rec(
-                            "replacement",
-                            "Ersatzfahrzeug disponieren",
-                            "Freie Fahrzeuge mit ausreichender Kapazität, Übernahme vor Ort",
+                            "contact_driver",
+                            "Fahrer kontaktieren",
+                            "Schaden und voraussichtliche Standzeit klären (Nachricht oder Anruf)",
                         ),
                         _rec(
                             "notify_customer", "Kunden informieren", "Betroffene Lieferzeitfenster"

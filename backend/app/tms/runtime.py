@@ -32,7 +32,13 @@ from pydantic import BaseModel
 from ..timeplan import LOCAL_TZ
 from .config import TmsConfig, apply_settings, config_to_dict, load_config
 from .dataset import Dataset
-from .demo import SIM_DAY_START, build_demo_dataset, local_dt, retime_open_orders
+from .demo import (
+    REST_DAY_REASON,
+    SIM_DAY_START,
+    build_demo_dataset,
+    local_dt,
+    retime_open_orders,
+)
 from .devices import DeviceRegistry
 from .domain import (
     AuditEntry,
@@ -403,9 +409,10 @@ class DemoManager:
         with self._lock:
             day = self.today()
             if self._base is None or self._base.day != day:
+                # Tageswechsel: Sandboxen bleiben bestehen und übernehmen beim nächsten Zugriff
+                # die Touren des neuen Tages (Kopplungen, Nachrichten, Änderungen bleiben)
                 self._base = build_demo_dataset(day, self.config)
                 self._cache = {}
-                self._sandboxes.clear()
             return self._base
 
     def _copy(self, base: Dataset) -> Dataset:
@@ -425,13 +432,42 @@ class DemoManager:
             eval_cache=self._cache,
         )
 
+    def _roll_over(self, ws: Workspace, base: Dataset) -> None:
+        """Sandbox auf den neuen Tag fortschreiben: neue Touren und Aufträge aus dem
+        Tagesdatensatz, Dienstplan (Ruhetage) der Fahrer; Bestehendes bleibt unverändert."""
+        ds = ws.dataset
+        for tour_id, tour in base.tours.items():
+            if tour_id not in ds.tours:  # Übernacht-Touren hat die Sandbox bereits
+                ds.tours[tour_id] = copy.deepcopy(tour)
+        for order_id, order in base.orders.items():
+            if order_id not in ds.orders:
+                ds.orders[order_id] = copy.deepcopy(order)
+        for driver_id, planned in base.drivers.items():
+            driver = ds.drivers.get(driver_id)
+            if driver is None:
+                continue
+            own = [a for a in driver.absences if a.reason != REST_DAY_REASON]
+            rest = [a for a in planned.absences if a.reason == REST_DAY_REASON]
+            driver.absences = sorted([*own, *copy.deepcopy(rest)], key=lambda a: a.start)
+            driver.shift_start, driver.shift_end = planned.shift_start, planned.shift_end
+        for key, value in base.counters.items():
+            ds.counters[key] = max(ds.counters.get(key, 0), value)
+        ds.day = base.day
+        ds.eval_cache = self._cache
+        if isinstance(ws.clock, SimClock):
+            ws.clock.day = base.day
+            ws.clock.reset()  # steuerbare Uhr: Beginn des neuen Tages; Echtzeit: ohne Wirkung
+
     def sandbox(self, sid: str | None) -> tuple[str, Workspace, bool]:
         """Sandbox zur Sitzungskennung; neu angelegt, wenn unbekannt oder abgelaufen."""
         base = self.base()
         with self._lock:
             self._evict()
             if sid and sid in self._sandboxes:
-                return sid, self._sandboxes[sid], False
+                ws = self._sandboxes[sid]
+                if ws.dataset.day != base.day:
+                    self._roll_over(ws, base)
+                return sid, ws, False
             new_sid = sid if sid and len(sid) >= 16 else secrets.token_urlsafe(18)
             dataset = self._copy(base)
             clock: SimClock

@@ -68,6 +68,27 @@ function stopIcon(L: typeof Leaflet, text: string, state: string, windowState: s
   });
 }
 
+function phoneIcon(L: typeof Leaflet, fresh: boolean) {
+  const color = fresh ? "#0ea5e9" : "#64748b";
+  return L.divIcon({
+    className: "",
+    iconSize: [24, 24],
+    iconAnchor: [12, 12],
+    html: `<span style="display:flex;align-items:center;justify-content:center;width:24px;height:24px;border-radius:9999px;background:${color};border:2px solid #fff;box-shadow:0 2px 8px rgba(0,0,0,.45)"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="2" width="14" height="20" rx="2"/><path d="M12 18h.01"/></svg></span>`,
+  });
+}
+
+/** Gerätestandort eines Fahrers ohne laufende Tour (Standortfreigabe der Fahrer-App). */
+export interface DevicePoint {
+  driverId: string;
+  name: string;
+  lat: number;
+  lng: number;
+  accuracy_m: number | null;
+  at: string | null;
+  fresh: boolean;
+}
+
 function depotIcon(L: typeof Leaflet, idle: number) {
   return L.divIcon({
     className: "",
@@ -85,6 +106,8 @@ export interface FleetMapProps {
   selectedTourId: string | null;
   onSelectTour: (id: string | null) => void;
   height?: string;
+  devices?: DevicePoint[];
+  onSelectDevice?: (driverId: string) => void;
 }
 
 /**
@@ -93,6 +116,8 @@ export interface FleetMapProps {
  * Strecken, Stopps der ausgewählten Tour und Depots mit Anzahl verfügbarer Fahrzeuge.
  * Routen sind im Demobetrieb schematisch (Luftlinie), nicht straßengenau.
  */
+const EMPTY_DEVICES: DevicePoint[] = [];
+
 export function FleetMap({
   tours,
   vehicles,
@@ -101,6 +126,8 @@ export function FleetMap({
   selectedTourId,
   onSelectTour,
   height = "h-[460px]",
+  devices = EMPTY_DEVICES,
+  onSelectDevice,
 }: FleetMapProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<Leaflet.Map | null>(null);
@@ -178,6 +205,19 @@ export function FleetMap({
         .addTo(layer);
     }
 
+    for (const d of devices) {
+      const marker = L.marker([d.lat, d.lng], { icon: phoneIcon(L, d.fresh), zIndexOffset: 400 })
+        .bindTooltip(
+          `<strong>${escapeHtml(d.name)}</strong> · Handy-Standort<br/>` +
+            `ohne laufende Tour${d.accuracy_m ? ` · ± ${Math.round(d.accuracy_m)} m` : ""}<br/>` +
+            `Letzte Meldung: ${escapeHtml(ago(d.at, now))}`,
+          { direction: "top", offset: [0, -12] },
+        )
+        .addTo(layer);
+      if (onSelectDevice) marker.on("click", () => onSelectDevice(d.driverId));
+      bounds.extend(marker.getLatLng());
+    }
+
     const selected = visibleTours.find((t) => t.id === selectedTourId) ?? null;
     for (const tour of visibleTours) {
       const color = TONE_HEX[liveTone(tour.state)];
@@ -251,7 +291,18 @@ export function FleetMap({
         map.fitBounds(bounds, { padding: [36, 36], maxZoom: 9 });
       }
     }
-  }, [ready, visibleTours, vehicles, depots, selectedTourId, autoCenter, now, onSelectTour]);
+  }, [
+    ready,
+    visibleTours,
+    vehicles,
+    depots,
+    devices,
+    selectedTourId,
+    autoCenter,
+    now,
+    onSelectTour,
+    onSelectDevice,
+  ]);
 
   const drivers = useMemo(
     () =>

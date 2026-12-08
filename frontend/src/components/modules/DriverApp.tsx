@@ -40,6 +40,7 @@ import { enc } from "@/lib/tms/api";
 import { fmt } from "@/lib/tms/format";
 import { useCachedResource, useResource, useToast } from "@/lib/tms/hooks";
 import { STOP_STATUS, joinAddress } from "@/lib/tms/labels";
+import { readShare, setTourTracking, useLocationSharing } from "@/lib/tms/location";
 import { BackgroundGeolocation, isNativeApp, useNativeApp } from "@/lib/tms/native";
 import { geoUrl, isAndroid, navigationUrl, routeUrl } from "@/lib/tms/navigation";
 import {
@@ -59,7 +60,7 @@ const INCIDENT_KINDS = [
   { value: "delay", label: "Verzögerung (Stau, Wartezeit)" },
   { value: "access", label: "Kein Zugang / Empfänger nicht erreichbar" },
   { value: "damage", label: "Ware beschädigt" },
-  { value: "breakdown", label: "Fahrzeugpanne (Tour wird abgebrochen)" },
+  { value: "breakdown", label: "Fahrzeugpanne" },
   { value: "accident", label: "Unfall" },
   { value: "other", label: "Sonstiges" },
 ];
@@ -132,6 +133,13 @@ function useTracking(tour: DriverTour | null, query: string, onSent: (msg: strin
   const origin = lastDone ?? tour?.stops[0];
   const originPos = origin ? ([origin.lat, origin.lng] as [number, number]) : null;
   const simTarget = mode === "simulator" && target ? `${target[0]},${target[1]}` : "";
+
+  useEffect(() => {
+    // Standortfreigabe (Gerätestandort) pausiert, solange die Tour selbst überträgt
+    if (mode === "off" || !tourId) return;
+    setTourTracking(true);
+    return () => setTourTracking(false);
+  }, [mode, tourId]);
 
   useEffect(() => {
     if (mode === "off" || !tourId) return;
@@ -633,6 +641,7 @@ function TourView({
   const [notice, setNotice] = useState<string | null>(null);
   const native = useNativeApp();
   const tracking = useTracking(tour, query, setNotice);
+  const shared = readShare(scope || null) === "on";
   const chooseTracking = (m: TrackingMode) => {
     if (m === "device" && !("geolocation" in navigator) && !native) {
       setNotice("Dieses Gerät stellt keine Standortbestimmung bereit");
@@ -808,11 +817,17 @@ function TourView({
       {started && !finished && tracking.mode === "off" && (
         <div
           role="status"
-          className="flex items-center gap-3 rounded-xl border border-warn/40 bg-warn-soft px-3 py-2.5 text-xs text-warn-text"
+          className={`flex items-center gap-3 rounded-xl border px-3 py-2.5 text-xs ${
+            shared
+              ? "border-line bg-surface text-fg-muted"
+              : "border-warn/40 bg-warn-soft text-warn-text"
+          }`}
         >
           <Satellite className="h-4 w-4 shrink-0" aria-hidden />
           <span className="flex-1">
-            Standortübertragung ist aus – die Disposition sieht Ihre Position nicht.
+            {shared
+              ? "Ihr Standort wird über die Standortfreigabe alle 30 s übertragen, solange die App geöffnet ist. Für die Übertragung bei gesperrtem Bildschirm (Android-App) hier einschalten."
+              : "Standortübertragung ist aus – die Disposition sieht Ihre Position nicht."}
           </span>
           <Button size="sm" variant="primary" onClick={() => chooseTracking("device")}>
             Einschalten
@@ -1079,7 +1094,8 @@ function TourView({
           </Field>
           {dialog?.kind === "incident" && incidentKind === "breakdown" && (
             <p className="text-xs text-warn-text">
-              Die Tour wird abgebrochen; die Disposition plant ein Ersatzfahrzeug.
+              Die Disposition wird sofort informiert. Die Tour bleibt bestehen: Nach der Behebung
+              einfach weiterfahren und Ankunft bzw. Zustellung wie gewohnt melden.
             </p>
           )}
         </div>
@@ -1090,19 +1106,135 @@ function TourView({
 
 /** Startbildschirm ohne Sitzung: Kopplungscode, Demo oder Anmeldung mit Benutzerkonto. */
 /**
- * Nachrichten der Disposition: Abfrage alle 15 s, Hinweis bei ungelesenen Nachrichten
- * (mit Vibration, sofern das Gerät sie unterstützt) und Verlauf im Dialog.
+ * Kopplung aktiv: Standortfreigabe (Einwilligung direkt nach der Kopplung), Standortanfragen
+ * der Disposition und Nachrichten. Gemeinsame Kurzabfrage ``driver/status`` alle 10 s.
  */
-function DriverMessages({ query }: { query: string }) {
-  const res = useResource<{ unread: number }>(`driver/messages${query}`, 15_000);
-  const unread = res.data?.unread ?? 0;
+function DriverPresence({
+  query,
+  scope,
+  isDriver,
+}: {
+  query: string;
+  scope: string | null;
+  isDriver: boolean;
+}) {
+  const status = useResource<{ unread: number; location_request: string | null }>(
+    `driver/status${query}`,
+    10_000,
+  );
+  const sharing = useLocationSharing(isDriver ? scope : null, isDriver);
+  const request = isDriver ? (status.data?.location_request ?? null) : null;
+  const handled = useRef<string | null>(null);
+  const { sendNow, enabled } = sharing;
+  const reload = status.reload;
+  useEffect(() => {
+    // Standortanfrage der Disposition bei erteilter Freigabe sofort beantworten
+    if (!request || !enabled || handled.current === request) return;
+    handled.current = request;
+    const t = window.setTimeout(() => {
+      sendNow(true);
+      window.setTimeout(reload, 4_000);
+    }, 0);
+    return () => window.clearTimeout(t);
+  }, [request, enabled, sendNow, reload]);
+  const sendOnce = () => {
+    sendNow(true);
+    window.setTimeout(reload, 4_000);
+  };
+
+  return (
+    <>
+      {isDriver && sharing.choice === null && (
+        <section className="flex flex-col gap-2 rounded-2xl border border-accent bg-accent-soft p-4">
+          <p className="flex items-center gap-2 text-sm font-semibold text-fg">
+            <LocateFixed className="h-4 w-4 text-accent-text" aria-hidden /> Standort für die
+            Disposition freigeben?
+          </p>
+          <p className="text-xs text-fg-muted">
+            {request ? "Die Disposition bittet um Ihren aktuellen Standort. " : ""}
+            Bei Freigabe sendet die App sofort und danach alle 30 s Ihren Standort, solange sie
+            geöffnet ist – auch ohne laufende Tour. Sie können die Freigabe jederzeit beenden.
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <Button size="sm" variant="primary" onClick={() => sharing.setChoice("on")}>
+              <LocateFixed className="h-4 w-4" aria-hidden /> Standort teilen
+            </Button>
+            <Button size="sm" onClick={() => sharing.setChoice("off")}>
+              Nicht jetzt
+            </Button>
+          </div>
+        </section>
+      )}
+      {isDriver && sharing.choice === "off" && request && (
+        <section className="flex flex-col gap-2 rounded-2xl border border-warn/40 bg-warn-soft p-4">
+          <p className="text-sm font-semibold text-warn-text">
+            Die Disposition bittet um Ihren aktuellen Standort.
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <Button size="sm" variant="primary" onClick={sendOnce} disabled={sharing.busy}>
+              Einmal senden
+            </Button>
+            <Button size="sm" onClick={() => sharing.setChoice("on")}>
+              Immer teilen
+            </Button>
+          </div>
+        </section>
+      )}
+      {isDriver && sharing.choice !== null && (
+        <p
+          role="status"
+          className="flex items-center gap-2 rounded-xl border border-line bg-surface px-3 py-2 text-xs text-fg-muted"
+        >
+          <LocateFixed
+            className={`h-3.5 w-3.5 shrink-0 ${sharing.enabled ? "text-good-text" : "text-fg-subtle"}`}
+            aria-hidden
+          />
+          <span className="min-w-0 flex-1">
+            {sharing.enabled
+              ? sharing.error
+                ? `Standort nicht übertragen: ${sharing.error}`
+                : sharing.last
+                  ? `Standort geteilt · zuletzt ${fmt.clock(sharing.last.at)}${
+                      sharing.last.accuracy ? ` (± ${Math.round(sharing.last.accuracy)} m)` : ""
+                    }`
+                  : sharing.busy
+                    ? "Standort wird ermittelt …"
+                    : "Standort wird geteilt"
+              : "Standortfreigabe aus"}
+          </span>
+          <button
+            type="button"
+            onClick={() => sharing.setChoice(sharing.enabled ? "off" : "on")}
+            className="shrink-0 rounded-lg px-2 py-1 font-medium text-accent-text hover:bg-surface-2"
+          >
+            {sharing.enabled ? "Beenden" : "Einschalten"}
+          </button>
+        </p>
+      )}
+      <DriverMessages query={query} unread={status.data?.unread ?? 0} reload={reload} />
+    </>
+  );
+}
+
+/**
+ * Nachrichten der Disposition (Abfrage über ``driver/status``): Hinweis bei ungelesenen
+ * Nachrichten (mit Vibration, sofern das Gerät sie unterstützt) und Verlauf im Dialog.
+ */
+function DriverMessages({
+  query,
+  unread,
+  reload,
+}: {
+  query: string;
+  unread: number;
+  reload: () => void;
+}) {
   const [open, setOpen] = useState(false);
   const seen = useRef(0);
   useEffect(() => {
     if (unread > seen.current && !open) navigator.vibrate?.([200, 100, 200]);
     seen.current = unread;
   }, [unread, open]);
-  const reload = res.reload;
   const close = useCallback(() => {
     setOpen(false);
     reload();
@@ -1391,7 +1523,7 @@ export function DriverApp() {
               )}
             </section>
           )}
-          {path && <DriverMessages query={query} />}
+          {path && <DriverPresence query={query} scope={scope} isDriver={isDriver} />}
           {!path ? null : res.error && !res.data ? (
             <ErrorState message={res.error} onRetry={res.reload} />
           ) : !res.data ? (

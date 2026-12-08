@@ -5,8 +5,10 @@ nie persistiert) und vollständig konsistent: Aufträge verweisen auf Kunden und
 Touren auf Fahrer, Fahrzeuge und Aufträge; Kennzahlen werden ausschließlich aus diesen
 Datensätzen berechnet.
 
-Umfang (bewusst überschaubar): 2 Depots, 7 Kunden, 12 Fahrzeuge, 10 Fahrer, 7 Touren und
-rund 40 Aufträge am Demotag sowie eine abgeschlossene Historie über ``history_days`` Tage
+Umfang (bewusst überschaubar): 2 Depots, 7 Kunden, 14 Fahrzeuge, 20 Fahrer (je Depot neun
+Schichtfahrer im rollierenden Dienstplan und ein Springer), 12 Touren im Zwei-Stunden-Takt
+(zuzüglich der Touren vom Vorabend, die über Mitternacht laufen) und
+rund 70 Aufträge am Demotag sowie eine abgeschlossene Historie über ``history_days`` Tage
 (archivierte Aufträge) für Trends und Vorperiodenvergleiche.
 """
 
@@ -52,40 +54,114 @@ from .reference_data import (
 
 __all__ = [
     "Dataset",
+    "MIN_CONCURRENT_TOURS",
+    "REST_DAY_REASON",
+    "ROSTER",
+    "TODAY_DEPARTURES",
     "SIM_DAY_START",
     "build_demo_dataset",
     "local_dt",
     "order_price",
     "retime_open_orders",
+    "roster_slot",
     "time_window",
+    "touches_sunday_ban",
 ]
 
-# Fahrzeuge je Depot; die ersten fünf haben einen Stammfahrer, das sechste ist Reserve.
-VEHICLE_MIX = ["VAN35", "LKW75", "LKW75", "LKW12", "SZM40", "VAN35"]
-DRIVERS_PER_DEPOT = 5
+# Fahrzeuge je Depot; die ersten sechs haben einen Stammfahrer, das siebte ist Reserve.
+# Überwiegend 7,5-t-Lkw: Sie dürfen auch sonntags fahren und erreichen mit 15 Paletten
+# Schichttouren von 6,5–8,5 h (ein Transporter mit 4 Paletten bliebe darunter).
+VEHICLE_MIX = ["LKW75", "LKW75", "LKW75", "LKW12", "SZM40", "LKW75", "VAN35"]
+STAMM_VEHICLES = 6
+# Rollierender Dienstplan je Depot (Zyklus 9 Wochen): Schichtfahrer i arbeitet am Tag n gemäß
+# ROSTER[(n + 7 i) mod 63], Ziffer = Abfahrtsslot des Tages (Index in TODAY_DEPARTURES),
+# "-" = frei. Das Muster wurde mit CP-SAT (OR-Tools) bestimmt und erfüllt:
+#   - jeden Tag ist jeder der sechs Abfahrtsslots genau einmal besetzt, drei Fahrer haben frei;
+#   - höchstens fünf Arbeitstage am Stück, freie Tage stets als Block von mindestens zwei Tagen;
+#   - innerhalb eines Arbeitsblocks beginnt der Dienst nie früher als am Vortag, die tägliche
+#     Ruhezeit beträgt damit mindestens 24 h abzüglich Tourdauer (>= 13,5 h; Art. 8 Abs. 2
+#     VO (EG) Nr. 561/2006 verlangt 11 h);
+#   - zwischen zwei Arbeitsblöcken liegen mindestens 45 h Ruhe (regelmäßige wöchentliche
+#     Ruhezeit, Art. 8 Abs. 6), spätestens nach fünf Arbeitstagen.
+# Geprüft in tests/test_tms_realtime.py (Dienstplanregeln) und über die Lenk- und
+# Ruhezeitauswertung der simulierten Touren.
+ROSTER = "--55555--1133--222--33333---44444--000--4455--11111--2222--0000"
+ROSTER_DRIVERS = len(ROSTER) // 7
+ROSTER_LICENSE = "CE"  # Schichtfahrer fahren jedes Fahrzeug des Depots
+RESERVE_LICENSE = "C"  # Springer (Sicherung der Mindestabdeckung, Urlaubsvertretung)
+REST_DAY_REASON = "Ruhetag (Dienstplan)"
+# höchste gleichmäßige Verspätung je Tour (Anteil der Tourdauer): 4 h x 1,12 < 4,5 h
+MAX_DELAY_SHARE = 0.12
 LICENSES = {
     "B": ["B"],
     "C1": ["B", "C1"],
     "C": ["B", "C1", "C"],
     "CE": ["B", "C1", "C", "CE"],
 }
-# Schichtbetrieb rund um die Uhr: Abfahrten je Depot (Ortszeit), gegeneinander versetzt, sodass
-# zu jeder Tageszeit mindestens eine Tour unterwegs ist (Nacht-, Früh-, Tages-, Spätschicht).
+# Schichtbetrieb rund um die Uhr: Je Depot fährt alle 4 h eine Tour ab, die Depots sind um 2 h
+# versetzt (gemeinsam ein Zwei-Stunden-Takt). Die Fahrer je Abfahrt bestimmt ROSTER.
+# Bei einer Tourdauer von mindestens 6,5 h sind damit zu jeder Zeit mindestens drei Touren
+# unterwegs (die drei jüngsten Abfahrten liegen höchstens 6 h zurück), meist vier. Touren vom
+# Vorabend, die über Mitternacht laufen, gehören zum Datensatz des Tages.
 # Sonntags fahren nur Fahrzeuge bis 7,5 t zulässiger Gesamtmasse (Sonntagsfahrverbot nach
-# § 30 Abs. 3 StVO); gesetzliche Feiertage sind nicht berücksichtigt.
+# § 30 Abs. 3 StVO, 0–22 Uhr); gesetzliche Feiertage sind nicht berücksichtigt.
 TODAY_DEPARTURES = {
-    "D-KOE": ["00:00", "06:00", "11:30", "17:30"],
-    "D-FRA": ["03:00", "08:30", "14:00", "20:00"],
+    "D-KOE": ["00:00", "04:00", "08:00", "12:00", "16:00", "20:00"],
+    "D-FRA": ["02:00", "06:00", "10:00", "14:00", "18:00", "22:00"],
 }
+MIN_CONCURRENT_TOURS = 3
+# Wendezeit eines Fahrzeugs zwischen zwei Touren (inkl. Puffer für Verspätungen)
+VEHICLE_TURNAROUND = timedelta(hours=2)
 # Schichtdauer ab 30 min vor Abfahrt (Arbeitszeit höchstens 10 h, § 3 ArbZG)
 SHIFT_LEAD_MIN = 30
 SHIFT_HOURS = 10
-TOUR_HOURS = (4.0, 8.5)  # Tourdauer: Lücken vermeiden, Schicht (10 h) einhalten
-TOUR_ATTEMPTS = 6
+TOUR_HOURS = (6.5, 8.5)  # Tourdauer: ≥ 3 Touren gleichzeitig, Schicht (10 h) einhalten
+TOUR_ATTEMPTS = 8
 UNPLANNED_ORDERS = 12
 # Startzeit der steuerbaren Simulationsuhr (feste Testtage); die Demo läuft sonst in Echtzeit
 SIM_DAY_START = time(10, 30)
 SMALL_VEHICLE_CLASSES = ("B", "C1")  # bis 7,5 t zGM
+
+
+def roster_slot(index: int, day: date) -> int | None:
+    """Abfahrtsslot des Schichtfahrers ``index`` am Tag ``day`` (None = frei)."""
+    c = ROSTER[(day.toordinal() + 7 * index) % len(ROSTER)]
+    return None if c == "-" else int(c)
+
+
+def _staff(drivers: dict[str, Driver], depot_id: str) -> tuple[list[Driver], list[Driver]]:
+    """Schichtfahrer (Dienstplan-Reihenfolge) und Springer eines Depots."""
+    team = sorted((d for d in drivers.values() if d.depot_id == depot_id), key=lambda d: d.id)
+    return team[:ROSTER_DRIVERS], team[ROSTER_DRIVERS:]
+
+
+def _on_duty(drivers: dict[str, Driver], depot_id: str, slot: int, day: date) -> Driver:
+    roster, _ = _staff(drivers, depot_id)
+    return next(d for i, d in enumerate(roster) if roster_slot(i, day) == slot)
+
+
+def _capped(tour: Tour, scenario: Scenario) -> Scenario:
+    """Verspätung begrenzen: Die Simulation dehnt die Tour gleichmäßig; geplante Lenkblöcke
+    (höchstens PLAN_DRIVE_LIMIT_MINUTES) bleiben so unter 4,5 h (Art. 7 VO (EG) Nr. 561/2006)."""
+    span = (tour.planned_end - tour.planned_start).total_seconds() / 60
+    cap = MAX_DELAY_SHARE * span
+    if scenario.final_delay_minutes > cap:
+        scenario.final_delay_minutes = cap
+    return scenario
+
+
+def _rest_days(index: int, first: date, last: date) -> list[Absence]:
+    """Freie Tage des Schichtfahrers ``index`` im Zeitraum, zu Blöcken zusammengefasst."""
+    out: list[Absence] = []
+    day = first
+    while day <= last:
+        if roster_slot(index, day) is None:
+            if out and out[-1].end == day - timedelta(days=1):
+                out[-1].end = day
+            else:
+                out.append(Absence(start=day, end=day, reason=REST_DAY_REASON))
+        day += timedelta(days=1)
+    return out
 
 
 def local_dt(day: date, hhmm: str | time) -> datetime:
@@ -99,6 +175,16 @@ def time_window(day: date, start: str, end: str) -> tuple[datetime, datetime]:
     if b <= a:
         b += timedelta(days=1)
     return a, b
+
+
+def touches_sunday_ban(start: datetime, end: datetime) -> bool:
+    """Überschneidet [start, end) das Sonntagsfahrverbot (sonntags 0–22 Uhr)?"""
+    day = start.date()
+    while day <= end.date():
+        if day.weekday() == 6 and start < local_dt(day, "22:00") and end > local_dt(day, "00:00"):
+            return True
+        day += timedelta(days=1)
+    return False
 
 
 def _floor15(dt: datetime) -> datetime:
@@ -194,6 +280,26 @@ class _Builder:
         self.rng.shuffle(names)
         k = 0
         d = 0
+
+        def driver(depot_id: str, license_class: str, vehicle_id: str | None) -> str:
+            nonlocal d
+            d += 1
+            did = f"F-{d:03d}"
+            first, last = names[d]
+            drivers[did] = Driver(
+                id=did,
+                name=f"{first} {last}",
+                phone=f"+49 151 0000 {d:04d}",
+                email=f"{first.lower()}.{last.lower()}@demo-logistik.example",
+                license_classes=LICENSES[license_class],
+                depot_id=depot_id,
+                shift_start="06:00",
+                shift_end="16:00",
+                status=DriverStatus.AVAILABLE,
+                vehicle_id=vehicle_id,
+            )
+            return did
+
         for depot_id in DEMO_DEPOTS:
             prefix = DEPOTS[depot_id][4]
             for slot, code in enumerate(VEHICLE_MIX):
@@ -201,23 +307,7 @@ class _Builder:
                 vt = self.config.vehicle_type(code)
                 odometer = self.rng.randint(35_000, 420_000)
                 vid = f"V-{k:03d}"
-                did = None
-                if slot < DRIVERS_PER_DEPOT:
-                    d += 1
-                    did = f"F-{d:03d}"
-                    first, last = names[d]
-                    drivers[did] = Driver(
-                        id=did,
-                        name=f"{first} {last}",
-                        phone=f"+49 151 0000 {d:04d}",
-                        email=f"{first.lower()}.{last.lower()}@demo-logistik.example",
-                        license_classes=LICENSES[vt.license_class],
-                        depot_id=depot_id,
-                        shift_start="06:00",
-                        shift_end="16:00",
-                        status=DriverStatus.AVAILABLE,
-                        vehicle_id=vid,
-                    )
+                did = driver(depot_id, ROSTER_LICENSE, vid) if slot < STAMM_VEHICLES else None
                 vehicles[vid] = Vehicle(
                     id=vid,
                     plate=f"{prefix}-TM {100 + k}",
@@ -230,6 +320,10 @@ class _Builder:
                     maintenance_due_date=self.day + timedelta(days=self.rng.randint(12, 160)),
                     driver_id=did,
                 )
+            # weitere Schichtfahrer ohne Stammfahrzeug, danach der Springer
+            for _ in range(ROSTER_DRIVERS - STAMM_VEHICLES):
+                driver(depot_id, ROSTER_LICENSE, None)
+            driver(depot_id, RESERVE_LICENSE, None)
         return vehicles, drivers
 
     # ---------------------------------------------------------------- Aufträge/Touren
@@ -378,25 +472,39 @@ class _Builder:
             if weekday == 6:
                 continue  # sonntags kein Betrieb (Sonn- und Feiertagsfahrverbot, § 30 StVO)
             for depot_id, depot in depots.items():
-                pairs = [v for v in vehicles.values() if v.depot_id == depot_id and v.driver_id]
+                # Ausschnitt des Dienstplans: Abfahrten, die vor Mitternacht enden (die übrigen
+                # Touren des Vortags führt der Tagesdatensatz als Übernacht-Touren)
+                departures = [
+                    k
+                    for k, dep in enumerate(TODAY_DEPARTURES[depot_id])
+                    if local_dt(day, dep) + timedelta(hours=TOUR_HOURS[1])
+                    <= local_dt(day + timedelta(days=1), "00:00")
+                ]
                 count = 1 if weekday == 5 else self.rng.randint(3, 4)
-                for k, vehicle in enumerate(self.rng.sample(pairs, count)):
-                    start = local_dt(
-                        day, f"{self.rng.randint(5, 9):02d}:{self.rng.choice([0, 30]):02d}"
+                fleet = [v for v in vehicles.values() if v.depot_id == depot_id]
+                used: set[str] = set()
+                for k in sorted(self.rng.sample(departures, min(count, len(departures)))):
+                    driver = _on_duty(drivers, depot_id, k, day)
+                    # Stammfahrzeug, sonst die Reserve, sonst ein freies Fahrzeug des Depots
+                    vehicle = min(
+                        (v for v in fleet if v.id not in used),
+                        key=lambda v: (v.id != driver.vehicle_id, v.driver_id is not None, v.id),
                     )
+                    used.add(vehicle.id)
+                    start = local_dt(day, TODAY_DEPARTURES[depot_id][k])
                     number = f"T-{day:%y%m%d}-{depot_id[2:]}{k + 1}"
                     tour, orders = self._tour(
                         number,
                         depot,
                         vehicle,
-                        drivers[vehicle.driver_id or ""],
+                        driver,
                         by_depot[depot_id],
                         start,
                         self.rng.randint(2, 4),
                         archived=True,
                         time_limit_s=0.003,
                     )
-                    tour.scenario = self._random_scenario()
+                    tour.scenario = _capped(tour, self._random_scenario())
                     tours.append(tour)
                     for o in orders:
                         o.status = OrderStatus.DELIVERED
@@ -413,50 +521,65 @@ class _Builder:
         by_depot = _by_depot(customers)
         tours: dict[str, Tour] = {}
         orders: dict[str, Order] = {}
-        for depot_id, depot in depots.items():
-            departures = TODAY_DEPARTURES[depot_id]
-            crews = self._crews(depot_id, vehicles, drivers)
-            for k, ((vehicle, driver), dep) in enumerate(zip(crews, departures, strict=False)):
-                number = f"T-{self.day:%y%m%d}-{depot_id[2:]}{k + 1}"
-                start = local_dt(self.day, dep)
-                shift_from = start - timedelta(minutes=SHIFT_LEAD_MIN)
-                driver.shift_start = f"{shift_from:%H:%M}"
-                driver.shift_end = f"{shift_from + timedelta(hours=SHIFT_HOURS):%H:%M}"
-                tour, tour_orders = self._bounded_tour(
-                    number, depot, vehicle, driver, by_depot[depot_id], start
-                )
-                tours[tour.id] = tour
-                for o in tour_orders:
-                    o.status = OrderStatus.ASSIGNED
-                    o.history = [
-                        StatusChange(at=o.created_at, status=OrderStatus.NEW),
-                        StatusChange(
-                            at=o.created_at + timedelta(minutes=20), status=OrderStatus.OPEN
-                        ),
-                        StatusChange(
-                            at=o.created_at + timedelta(hours=2),
-                            status=OrderStatus.PLANNED,
-                            note=f"Tour {tour.number} (Optimierung)",
-                        ),
-                        StatusChange(
-                            at=o.created_at + timedelta(hours=3),
-                            status=OrderStatus.ASSIGNED,
-                            note=f"Fahrer {tour.driver_id}",
-                        ),
-                    ]
-                    orders[o.id] = o
-                vehicles[vehicle.id].availability = VehicleAvailability.IN_USE
-                tour.history = [
+        prev = self.day - timedelta(days=1)
+        midnight = local_dt(self.day, "00:00")
+        # Abfahrten des Tages und des Vorabends (letztere nur, wenn sie über Mitternacht laufen)
+        plan = sorted(
+            (local_dt(day, dep), depot_id, k, day)
+            for depot_id in depots
+            for k, dep in enumerate(TODAY_DEPARTURES[depot_id])
+            for day in (prev, self.day)
+        )
+        busy: dict[str, list[tuple[datetime, datetime]]] = {}
+        for start, depot_id, k, day in plan:
+            if start + timedelta(hours=TOUR_HOURS[1]) <= midnight:
+                continue
+            depot = depots[depot_id]
+            driver = _on_duty(drivers, depot_id, k, day)
+            shift_from = start - timedelta(minutes=SHIFT_LEAD_MIN)
+            driver.shift_start = f"{shift_from:%H:%M}"
+            driver.shift_end = f"{shift_from + timedelta(hours=SHIFT_HOURS):%H:%M}"
+            vehicle = self._vehicle_for(driver, depot_id, start, vehicles, busy)
+            number = f"T-{day:%y%m%d}-{depot_id[2:]}{k + 1}"
+            seq = self.order_seq
+            tour, tour_orders = self._bounded_tour(
+                number, depot, vehicle, driver, by_depot[depot_id], start
+            )
+            if tour.planned_end <= midnight:
+                self.order_seq = seq  # Tour des Vorabends bereits beendet: verwerfen
+                continue
+            busy.setdefault(vehicle.id, []).append(
+                (tour.planned_start, tour.planned_end + VEHICLE_TURNAROUND)
+            )
+            tours[tour.id] = tour
+            for o in tour_orders:
+                o.status = OrderStatus.ASSIGNED
+                o.history = [
+                    StatusChange(at=o.created_at, status=OrderStatus.NEW),
+                    StatusChange(at=o.created_at + timedelta(minutes=20), status=OrderStatus.OPEN),
                     StatusChange(
-                        at=tour.planned_start - timedelta(hours=14), status=TourStatus.DRAFT
+                        at=o.created_at + timedelta(hours=2),
+                        status=OrderStatus.PLANNED,
+                        note=f"Tour {tour.number} (Optimierung)",
                     ),
                     StatusChange(
-                        at=tour.planned_start - timedelta(hours=13), status=TourStatus.RELEASED
-                    ),
-                    StatusChange(
-                        at=tour.planned_start - timedelta(hours=12), status=TourStatus.ASSIGNED
+                        at=o.created_at + timedelta(hours=3),
+                        status=OrderStatus.ASSIGNED,
+                        note=f"Fahrer {tour.driver_id}",
                     ),
                 ]
+                orders[o.id] = o
+            vehicles[vehicle.id].availability = VehicleAvailability.IN_USE
+            tour.history = [
+                StatusChange(at=tour.planned_start - timedelta(hours=14), status=TourStatus.DRAFT),
+                StatusChange(
+                    at=tour.planned_start - timedelta(hours=13), status=TourStatus.RELEASED
+                ),
+                StatusChange(
+                    at=tour.planned_start - timedelta(hours=12), status=TourStatus.ASSIGNED
+                ),
+            ]
+        self._fill_gaps(depots, by_depot, vehicles, drivers, tours, orders, busy)
         self._assign_scenarios(tours)
         self._unplanned_orders(depots, customers, orders)
         return tours, orders
@@ -503,31 +626,88 @@ class _Builder:
         self.order_seq = best[3]
         return best[1], best[2]
 
-    def _crews(
-        self, depot_id: str, vehicles: dict[str, Vehicle], drivers: dict[str, Driver]
-    ) -> list[tuple[Vehicle, Driver]]:
-        """Fahrzeug und Fahrer je Tour; sonntags nur Fahrzeuge bis 7,5 t (§ 30 Abs. 3 StVO)."""
-        sunday = self.day.weekday() == 6
-        fleet = [v for v in vehicles.values() if v.depot_id == depot_id]
-        if sunday:
-            fleet = [v for v in fleet if v.type.license_class in SMALL_VEHICLE_CLASSES]
-        else:
-            fleet = [v for v in fleet if v.driver_id]
-        staff = [d for d in drivers.values() if d.depot_id == depot_id]
-        used: set[str] = set()
-        crews: list[tuple[Vehicle, Driver]] = []
-        for vehicle in fleet:
-            fit = [
-                d
-                for d in staff
-                if d.id not in used and vehicle.type.license_class in d.license_classes
-            ]
-            # bevorzugt der Stammfahrer, sonst der erste Fahrer mit passender Fahrerlaubnis
-            driver = next((d for d in fit if d.id == vehicle.driver_id), fit[0] if fit else None)
-            if driver is not None:
-                used.add(driver.id)
-                crews.append((vehicle, driver))
-        return crews
+    def _fill_gaps(
+        self,
+        depots: dict[str, Depot],
+        by_depot: dict[str, list[Customer]],
+        vehicles: dict[str, Vehicle],
+        drivers: dict[str, Driver],
+        tours: dict[str, Tour],
+        orders: dict[str, Order],
+        busy: dict[str, list[tuple[datetime, datetime]]],
+    ) -> None:
+        """Sicherung: Fällt die Zahl laufender Touren unter MIN_CONCURRENT_TOURS (zu kurze Tour),
+        übernimmt ein Springer ab diesem Zeitpunkt eine Zusatztour."""
+        springers = [d for depot_id in depots for d in _staff(drivers, depot_id)[1]]
+        day_end = local_dt(self.day + timedelta(days=1), "00:00")
+        t = local_dt(self.day, "00:00")
+        while t < day_end and springers:
+            running = sum(1 for x in tours.values() if x.planned_start <= t < x.planned_end)
+            if running >= MIN_CONCURRENT_TOURS:
+                t += timedelta(minutes=5)
+                continue
+            driver = springers.pop(0)
+            depot = depots[driver.depot_id]
+            start = _floor15(t)
+            shift_from = start - timedelta(minutes=SHIFT_LEAD_MIN)
+            driver.shift_start = f"{shift_from:%H:%M}"
+            driver.shift_end = f"{shift_from + timedelta(hours=SHIFT_HOURS):%H:%M}"
+            try:
+                vehicle = self._vehicle_for(driver, depot.id, start, vehicles, busy)
+            except RuntimeError:
+                continue
+            prefix = f"T-{self.day:%y%m%d}-{depot.id[2:]}"
+            k = sum(1 for x in tours.values() if x.number.startswith(prefix)) + 1
+            tour, tour_orders = self._bounded_tour(
+                f"{prefix}{k}", depot, vehicle, driver, by_depot[depot.id], start
+            )
+            busy.setdefault(vehicle.id, []).append(
+                (tour.planned_start, tour.planned_end + VEHICLE_TURNAROUND)
+            )
+            tours[tour.id] = tour
+            for o in tour_orders:
+                o.status = OrderStatus.ASSIGNED
+                o.history = [StatusChange(at=o.created_at, status=OrderStatus.NEW)]
+                orders[o.id] = o
+            vehicles[vehicle.id].availability = VehicleAvailability.IN_USE
+
+    def _vehicle_for(
+        self,
+        driver: Driver,
+        depot_id: str,
+        start: datetime,
+        vehicles: dict[str, Vehicle],
+        busy: dict[str, list[tuple[datetime, datetime]]],
+    ) -> Vehicle:
+        """Freies Fahrzeug passend zur Fahrerlaubnis; bevorzugt das Stammfahrzeug.
+
+        Berührt die Tour (einschließlich Wendezeit) das Sonntagsfahrverbot, kommen nur
+        Fahrzeuge bis 7,5 t in Frage (§ 30 Abs. 3 StVO).
+        """
+        until = start + timedelta(hours=TOUR_HOURS[1]) + VEHICLE_TURNAROUND
+        small_only = touches_sunday_ban(start, until)
+
+        def usable(v: Vehicle) -> bool:
+            return (
+                v.depot_id == depot_id
+                and v.type.license_class in driver.license_classes
+                and (not small_only or v.type.license_class in SMALL_VEHICLE_CLASSES)
+                and all(b_end <= start or b_start >= until for b_start, b_end in busy.get(v.id, []))
+            )
+
+        fleet = sorted(
+            (v for v in vehicles.values() if usable(v)),
+            # Stammfahrzeug, sonst das größte freie Fahrzeug (lange Schichttour), Reserve bevorzugt
+            key=lambda v: (
+                v.id != driver.vehicle_id,
+                -v.type.pallets,
+                v.driver_id is not None,
+                v.id,
+            ),
+        )
+        if not fleet:
+            raise RuntimeError(f"Kein freies Fahrzeug für {driver.id} ab {start:%d.%m. %H:%M}")
+        return fleet[0]
 
     def _assign_scenarios(self, tours: dict[str, Tour]) -> None:
         # Sondersituationen bevorzugt auf Touren, die zur Startzeit der Simulationsuhr laufen
@@ -545,7 +725,7 @@ class _Builder:
         for tour in tours.values():
             tour.scenario = Scenario(final_delay_minutes=self.rng.uniform(0, 6))
         for tour, scenario in zip(ordered, specials, strict=False):
-            tour.scenario = scenario
+            tour.scenario = _capped(tour, scenario)
 
     def _unplanned_orders(
         self,
@@ -632,20 +812,29 @@ def build_demo_dataset(day: date, config: TmsConfig | None = None) -> Dataset:
     tours, orders = b.today(depots, customers, vehicles, drivers)
 
     used_drivers = {t.driver_id for t in tours.values()}
-    # Frankfurt: ein Fahrer im Urlaub, dessen Fahrzeug in der Inspektion
-    fra_idle = [d for d in drivers.values() if d.depot_id == "D-FRA" and d.id not in used_drivers]
-    if fra_idle:
-        absent = fra_idle[0]
-        absent.status = DriverStatus.UNAVAILABLE
-        absent.absence_reason = "Urlaub"
-        absent.absences = [
-            Absence(start=day - timedelta(days=2), end=day + timedelta(days=5), reason="Urlaub")
-        ]
-        if absent.vehicle_id:
-            v = vehicles[absent.vehicle_id]
-            v.availability = VehicleAvailability.MAINTENANCE
-            v.maintenance_status = "Inspektion (geplant)"
-            v.maintenance_due_date = day
+    for depot_id in depots:
+        roster, springers = _staff(drivers, depot_id)
+        # freie Tage des Dienstplans als Abwesenheit (keine Einplanung, keine Ersatzvorschläge)
+        for i, d in enumerate(roster):
+            d.absences = _rest_days(i, day - timedelta(days=7), day + timedelta(days=14))
+        # Frankfurt: der Springer im Urlaub
+        if depot_id == "D-FRA":
+            for absent in (x for x in springers if x.id not in used_drivers):
+                absent.status = DriverStatus.UNAVAILABLE
+                absent.absence_reason = "Urlaub"
+                absent.absences = [
+                    Absence(
+                        start=day - timedelta(days=2), end=day + timedelta(days=5), reason="Urlaub"
+                    )
+                ]
+    # Frankfurt: ein heute ungenutztes Fahrzeug in der Inspektion
+    used_vehicles = {t.vehicle_id for t in tours.values()}
+    fra_free = [v for v in vehicles.values() if v.depot_id == "D-FRA" and v.id not in used_vehicles]
+    if fra_free:
+        v = fra_free[-1]
+        v.availability = VehicleAvailability.MAINTENANCE
+        v.maintenance_status = "Inspektion (geplant)"
+        v.maintenance_due_date = day
     cutoff = day - timedelta(days=30)
     for d in drivers.values():
         d.completed_tours_30d = sum(
@@ -658,7 +847,10 @@ def build_demo_dataset(day: date, config: TmsConfig | None = None) -> Dataset:
 
     counters = {f"order-{day:%y%m%d}": b.order_seq}
     for depot_id in depots:
-        counters[f"tour-{day:%y%m%d}-{depot_id[2:]}"] = len(TODAY_DEPARTURES[depot_id])
+        prefix = f"T-{day:%y%m%d}-{depot_id[2:]}"
+        counters[f"tour-{day:%y%m%d}-{depot_id[2:]}"] = sum(
+            1 for t in tours.values() if t.number.startswith(prefix)
+        )
     counters["customer"] = len(customers)
     counters["vehicle"] = len(vehicles)
     counters["driver"] = len(drivers)

@@ -27,7 +27,7 @@ const SCENARIOS = [
   { value: "unplanned_stop", label: "Ungeplanter Halt", minutes: true },
   { value: "deviation", label: "Routenabweichung", minutes: true },
   { value: "gps_lost", label: "GPS-Signalverlust", minutes: false },
-  { value: "breakdown", label: "Fahrzeugausfall (Panne)", minutes: false },
+  { value: "breakdown", label: "Panne (Standzeit, danach Weiterfahrt)", minutes: true },
   { value: "clear", label: "Störung aufheben", minutes: false },
 ];
 
@@ -107,7 +107,8 @@ export function TourActions({ tour, onChanged }: { tour: TourRow; onChanged?: ()
             Neu optimieren (Vorschlag)
           </Button>
         )}
-        {can("dispatch") && started && !finished && (
+        {/* Touren werden nicht mehr abgebrochen; Ersatz nur für abgebrochene Touren aus Altdaten */}
+        {can("dispatch") && aborted && (
           <Button
             size="sm"
             icon={Truck}
@@ -229,7 +230,13 @@ export function TourActions({ tour, onChanged }: { tour: TourRow; onChanged?: ()
             )}
           </Field>
           {sc.minutes && (
-            <Field label="Zusätzliche Verzögerung (min)">
+            <Field
+              label={
+                scenario === "breakdown"
+                  ? "Standzeit bis zur Weiterfahrt (min)"
+                  : "Zusätzliche Verzögerung (min)"
+              }
+            >
               {(id) => (
                 <Input
                   id={id}

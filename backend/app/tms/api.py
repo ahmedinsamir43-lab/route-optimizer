@@ -31,13 +31,13 @@ from . import operations as ops
 from . import proposals as prop
 from .alerts import detect
 from .analytics import (
+    active_lives,
     compute_kpis,
     daily_stats,
     effective_order_statuses,
     finance,
     period_analytics,
     period_range,
-    today_lives,
 )
 from .auth import (
     PERMISSIONS,
@@ -636,6 +636,53 @@ def driver_messages_read(ctx: DriverApp, driver_id: str | None = None) -> dict[s
     return {"read": count}
 
 
+@router.get("/driver/status")
+def driver_status(ctx: DriverApp, driver_id: str | None = None) -> dict[str, object]:
+    """Kurzabfrage der Fahrer-App: ungelesene Nachrichten und offene Standortanfrage."""
+    did = _duty_driver(ctx, driver_id)
+    with _lock(ctx):
+        s = ctx.read()
+        unread = sum(
+            1
+            for m in s.dataset.messages.values()
+            if m.driver_id == did and m.sender == "dispatch" and m.read_at is None
+        )
+    request = ctx.ws.devices.location_request(did)
+    return {
+        "unread": unread,
+        "location_request": request.isoformat() if request else None,
+    }
+
+
+@router.post("/driver/location")
+def driver_location(body: PositionIn, ctx: DriverApp) -> dict[str, object]:
+    """Gerätestandort aus der Standortfreigabe der Fahrer-App – auch ohne laufende Tour.
+
+    Läuft eine Tour des Fahrers, wird die Position zusätzlich als Positionsmeldung der Tour
+    gespeichert (Live-Karte, Routenabweichung). Sonst bleibt sie nur im Arbeitsspeicher
+    (Gerätestatus) und wird nicht dauerhaft gespeichert.
+    """
+    p = ctx.principal
+    if p.role != Role.DRIVER or not p.driver_id:
+        raise HTTPException(status_code=403, detail="Nur in einer Fahrersitzung")
+    did = p.driver_id
+    with _lock(ctx):
+        tour_id = ops.running_tour_id(ctx.read(), did)
+    stored = False
+    if tour_id is not None:
+        try:
+            with ctx.ws.change(ctx.actor, "position", "tour", tour_id, audit=False) as s:
+                stored = ops.driver_position(
+                    s, tour_id, did, body.lat, body.lng, "driver_app", body.at
+                )
+        except TmsError:
+            tour_id = None
+    ctx.ws.devices.seen(
+        did, "unknown", position_source="driver_app", position=(body.lat, body.lng, body.accuracy_m)
+    )
+    return {"ok": True, "tour_id": tour_id, "stored": stored}
+
+
 @router.post("/driver/device/release")
 def driver_device_release(ctx: DriverApp) -> dict[str, object]:
     """Abmeldung in der Fahrer-App: Kopplung dieses Geräts freigeben."""
@@ -657,6 +704,24 @@ def driver_device_unpair(driver_id: str, ctx: Dispatch) -> dict[str, object]:
     return {"driver_id": driver_id, "unpaired": True}
 
 
+@router.post("/drivers/{driver_id}/location/request")
+def driver_location_request(driver_id: str, ctx: Dispatch) -> dict[str, object]:
+    """Aktuellen Standort beim gekoppelten Gerät anfragen (Antwort innerhalb von etwa 10 s,
+    sofern die Fahrer-App geöffnet ist und der Fahrer den Standort freigibt)."""
+    with ctx.ws.change(ctx.actor, "location_request", "driver", driver_id) as s:
+        driver = s.dataset.drivers.get(driver_id)
+        if driver is None:
+            raise TmsError("Fahrer nicht gefunden", 404)
+        if driver.device is None:
+            raise TmsError("Kein Gerät gekoppelt – Standort kann nicht angefragt werden", 409)
+    at = ctx.ws.devices.request_location(driver_id)
+    return {
+        "driver_id": driver_id,
+        "requested_at": at.isoformat(),
+        "device": ctx.ws.devices.view(driver_id),
+    }
+
+
 # =========================================================================== Lesen
 
 
@@ -665,7 +730,7 @@ def overview(ctx: Read) -> dict[str, object]:
     with _lock(ctx):
         s = ctx.read()
         ds = s.dataset
-        lives = today_lives(s)
+        lives = active_lives(s)
         stats = daily_stats(s)
         statuses = effective_order_statuses(ds, lives)
         visible = [
@@ -673,13 +738,15 @@ def overview(ctx: Read) -> dict[str, object]:
             for lv in lives.values()
             if lv.tour.status not in (TourStatus.DRAFT, TourStatus.CANCELLED)
         ]
+        # Tageskennzahlen nach Einsatzdatum, Lagebild einschließlich Übernacht-Touren
+        of_day = {lv.tour.id: lv for lv in visible if lv.tour.service_date == ds.day}
         tours = sorted(visible, key=lambda lv: (lv.tour.planned_start, lv.tour.id))
         alerts = detect(ds, {lv.tour.id: lv for lv in visible}, statuses, s.now, s.config)
         incidents = ops.merge_incidents(ds, alerts)
         prop.expire(s)
         return {
             "meta": _meta(s),
-            "kpis": compute_kpis(s, {lv.tour.id: lv for lv in visible}, stats),
+            "kpis": compute_kpis(s, of_day, stats),
             "tours": [tour_row(lv, ds) for lv in tours],
             "vehicles": vehicle_rows(ds, lives, s.now),
             "drivers": driver_rows(ds, lives, s.now, ctx.ws.devices),
@@ -773,7 +840,7 @@ def dispatch(
         s = ctx.read()
         ds = s.dataset
         target = day or ds.day
-        lives = {t.id: evaluate_tour(t, s.now, s.config) for t in ds.tours_on(target)}
+        lives = {t.id: evaluate_tour(t, s.now, s.config) for t in ds.tours_active_on(target)}
         statuses = effective_order_statuses(ds, lives)
         orders = [
             r
@@ -855,7 +922,7 @@ def drivers(ctx: Read) -> dict[str, object]:
         s = ctx.read()
         return {
             "meta": _meta(s),
-            "drivers": driver_rows(s.dataset, today_lives(s), s.now, ctx.ws.devices),
+            "drivers": driver_rows(s.dataset, active_lives(s), s.now, ctx.ws.devices),
         }
 
 
@@ -865,7 +932,7 @@ def vehicles(ctx: Read) -> dict[str, object]:
         s = ctx.read()
         return {
             "meta": _meta(s),
-            "vehicles": vehicle_rows(s.dataset, today_lives(s), s.now),
+            "vehicles": vehicle_rows(s.dataset, active_lives(s), s.now),
             "vehicle_types": [vt.model_dump() for vt in s.config.vehicle_types],
         }
 
@@ -892,7 +959,7 @@ def incidents(ctx: Read) -> dict[str, object]:
     with _lock(ctx):
         s = ctx.read()
         ds = s.dataset
-        lives = today_lives(s)
+        lives = active_lives(s)
         statuses = effective_order_statuses(ds, lives)
         visible = {
             k: v
@@ -1270,7 +1337,7 @@ def proposal_reject(proposal_id: str, ctx: Dispatch) -> dict[str, object]:
 def incident_update(incident_id: str, body: IncidentActionIn, ctx: Incidents) -> dict[str, object]:
     with ctx.ws.change(ctx.actor, f"incident_{body.action}", "incident", incident_id) as s:
         ds = s.dataset
-        lives = today_lives(s)
+        lives = active_lives(s)
         statuses = effective_order_statuses(ds, lives)
         alerts = detect(ds, lives, statuses, s.now, s.config)
         inc = ops.incident_action(s, incident_id, body, alerts, ctx.actor)
@@ -1399,9 +1466,16 @@ def driver_fail(
     return _driver_response(s, tour_id)
 
 
-def _position_seen(ctx: Ctx, source: str) -> None:
+def _position_seen(
+    ctx: Ctx, source: str, point: tuple[float, float, float | None] | None = None
+) -> None:
     if ctx.principal.role == Role.DRIVER and ctx.principal.driver_id:
-        ctx.ws.devices.seen(ctx.principal.driver_id, "unknown", position_source=source)
+        ctx.ws.devices.seen(
+            ctx.principal.driver_id,
+            "unknown",
+            position_source=source,
+            position=point if source == "driver_app" else None,
+        )
 
 
 @router.post("/driver/tours/{tour_id}/position")
@@ -1411,7 +1485,7 @@ def driver_position(
     did = _driver_id(ctx, driver_id)
     with ctx.ws.change(ctx.actor, "position", "tour", tour_id, audit=False) as s:
         stored = ops.driver_position(s, tour_id, did, body.lat, body.lng, body.source, body.at)
-    _position_seen(ctx, body.source)
+    _position_seen(ctx, body.source, (body.lat, body.lng, body.accuracy_m))
     return {"ok": True, "stored": stored, "at": s.now.isoformat()}
 
 
@@ -1424,7 +1498,8 @@ def driver_positions(
     points = [(p.lat, p.lng, p.at) for p in body.points]
     with ctx.ws.change(ctx.actor, "position", "tour", tour_id, audit=False) as s:
         stored = ops.driver_positions(s, tour_id, did, points, body.source)
-    _position_seen(ctx, body.source)
+    last = body.points[-1] if body.points else None
+    _position_seen(ctx, body.source, (last.lat, last.lng, last.accuracy_m) if last else None)
     return {"ok": True, "stored": stored, "count": len(points), "at": s.now.isoformat()}
 
 

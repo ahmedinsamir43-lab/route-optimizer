@@ -152,3 +152,15 @@ def test_plan_without_restrictions_matches_plain_optimum() -> None:
     _, best = plan_route(_line_matrix(km), stops, PARAMS, OptimizationMode.DISTANCE, _config(n=6))
     assert best.order == [0, 2, 4, 1, 3, 5]
     assert best.summary.distance_km == pytest.approx(50.0)
+
+
+def test_work_limit_inserts_rest_break_before_leg() -> None:
+    """§ 4 ArbZG: Arbeit (Lenken, Service) bis zur Pause begrenzt, auch unter 4,5 h Lenkzeit."""
+    dur = [[0, 1 * H, 0, 0], [1 * H, 0, 1 * H, 0], [0, 1 * H, 0, 1 * H], [0, 0, 1 * H, 0]]
+    service = [60, 90, 90, 0]  # Beladen 1 h, je 1,5 h Entladen
+    s = simulate([0, 1, 2, 3], dur, service, _config(n=4, work_limit_s=315 * MIN))
+    # 1 h + 1 h + 1,5 h + 1 h + 1,5 h = 6 h > 5:15 h -> Pause vor der Fahrt zu Stopp 2
+    assert len(s.breaks) == 1 and s.breaks[0].after_position == 1
+    assert s.breaks[0].start == datetime(2026, 12, 1, 10, 30, tzinfo=LOCAL_TZ)
+    # ohne Grenze (Standard) keine Pause: Lenkzeit insgesamt nur 3 h
+    assert simulate([0, 1, 2, 3], dur, service, _config(n=4)).breaks == []

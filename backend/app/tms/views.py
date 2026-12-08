@@ -126,6 +126,7 @@ def tour_row(live: TourLive, ds: Dataset) -> dict[str, object]:
         "window_violations_planned": t.window_violations_planned,
         "position_source": live.position_source,
         "off_route_km": live.off_route_km,
+        "resume_at": _iso(live.resume_at),
         "service_date": t.service_date.isoformat(),
     }
 

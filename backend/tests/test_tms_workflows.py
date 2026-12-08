@@ -311,8 +311,12 @@ def test_tour_lifecycle(client: TestClient) -> None:
 def test_absent_driver_rejected(client: TestClient) -> None:
     hd = h(demo(client, "dispatcher"))
     drivers = client.get("/api/tms/drivers", headers=hd).json()["drivers"]
-    absent = next(d for d in drivers if d["status"] == "unavailable")
     tomorrow = DAY + timedelta(days=1)
+    absent = next(
+        d
+        for d in drivers
+        if any(a["start"] <= tomorrow.isoformat() <= a["end"] for a in d["absences"])
+    )
     orders = _free_orders(client, hd, absent["depot_id"], tomorrow)
     vehicles = client.get("/api/tms/vehicles", headers=hd).json()["vehicles"]
     vehicle = next(
@@ -387,30 +391,42 @@ def test_reoptimize_requires_confirmation_and_detects_stale(client: TestClient) 
     ]
 
 
-def test_breakdown_replacement(client: TestClient) -> None:
+def test_breakdown_does_not_abort_tour(client: TestClient) -> None:
+    """Panne: Stillstand mit kritischem Ereignis, danach läuft die Tour verspätet weiter."""
     hd = demo(client, "dispatcher")
     sim(client, hd, action="pause")
-    sim(client, hd, action="time", time="12:30")
-    tours = client.get("/api/tms/overview", headers=h(hd)).json()["tours"]
-    broken = next(t for t in tours if "breakdown" in t["events"])
-    open_orders = [
-        s["order_id"] for s in broken["stops"] if s["kind"] == "delivery" and s["state"] != "done"
-    ]
-    r = client.post(f"/api/tms/tours/{broken['id']}/replacement", headers=h(hd), json={})
-    assert r.status_code == 200, r.text
-    proposal = r.json()["proposal"]
-    assert proposal["tours"][0]["stops"][1]["kind"] == "transfer"
-    r = client.post(f"/api/tms/proposals/{proposal['id']}/accept", headers=h(hd))
-    assert r.status_code == 200, r.text
-    new_id = proposal["tours"][0]["id"]
-    orders = {o["id"]: o for o in client.get("/api/tms/orders", headers=h(hd)).json()["orders"]}
-    assert all(orders[o]["tour_id"] == new_id for o in open_orders)
-    old = client.get(f"/api/tms/tours/{broken['id']}", headers=h(hd)).json()["tour"]
-    assert old["status"] == "aborted"
-    incidents = client.get("/api/tms/incidents", headers=h(hd)).json()["incidents"]
-    assert not any(
-        i["kind"] == "breakdown" and i["tour_id"] == broken["id"] and i["active"] for i in incidents
+    overview = client.get("/api/tms/overview", headers=h(hd)).json()
+    now = overview["meta"]["now"]
+    running = next(t for t in overview["tours"] if t["status"] == "in_progress" and not t["events"])
+    r = client.post(
+        f"/api/tms/sim/tours/{running['id']}/scenario",
+        headers=h(hd),
+        json={"kind": "breakdown", "minutes": 45},
     )
+    assert r.status_code == 200, r.text
+    # Ereignis tritt zeitnah ein (Vorlauf rund 15 s), nicht erst nach Minuten
+    sim(client, hd, action="time", time=_later(now, 2))
+    tours = {t["id"]: t for t in client.get("/api/tms/overview", headers=h(hd)).json()["tours"]}
+    broken = tours[running["id"]]
+    assert broken["status"] == "in_progress" and broken["state"] == "critical"
+    assert "breakdown" in broken["events"] and broken["resume_at"]
+    incidents = client.get("/api/tms/incidents", headers=h(hd)).json()["incidents"]
+    assert any(i["kind"] == "breakdown" and i["tour_id"] == running["id"] for i in incidents)
+    # Ersatzfahrzeug entfällt: die Tour wird nicht abgebrochen
+    r = client.post(f"/api/tms/tours/{running['id']}/replacement", headers=h(hd), json={})
+    assert r.status_code == 409
+    sim(client, hd, action="time", time=_later(now, 70))
+    after = next(
+        t
+        for t in client.get("/api/tms/overview", headers=h(hd)).json()["tours"]
+        if t["id"] == running["id"]
+    )
+    assert after["status"] in ("in_progress", "completed") and "breakdown" not in after["events"]
+    assert after["delay_minutes"] >= 40
+
+
+def _later(now: str, minutes: int) -> str:
+    return f"{datetime.fromisoformat(now) + timedelta(minutes=minutes):%H:%M}"
 
 
 def test_driver_app_flow(client: TestClient) -> None:
@@ -472,7 +488,7 @@ def test_driver_app_flow(client: TestClient) -> None:
     assert orders[second]["planning_status"] == "open" and orders[second]["tour_id"] is None
     tour = client.get(f"/api/tms/tours/{tid}", headers=h(dispatcher)).json()["tour"]
     assert tour["execution_mode"] == "reported" and tour["position_source"] == "gps"
-    # Pannenmeldung unterbricht die Tour und erzeugt ein Ereignis
+    # Pannenmeldung erzeugt ein kritisches Ereignis; die Tour läuft weiter (kein Abbruch)
     r = client.post(
         f"/api/tms/driver/tours/{tid}/incident",
         headers=h(driver),
@@ -480,7 +496,7 @@ def test_driver_app_flow(client: TestClient) -> None:
     )
     assert r.status_code == 201
     tour = client.get(f"/api/tms/tours/{tid}", headers=h(dispatcher)).json()["tour"]
-    assert tour["status"] == "aborted"
+    assert tour["status"] == "in_progress"
     incidents = client.get("/api/tms/incidents", headers=h(dispatcher)).json()["incidents"]
     report = next(i for i in incidents if i["source"] == "driver_report")
     r = client.post(

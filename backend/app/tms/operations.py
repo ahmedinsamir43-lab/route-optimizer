@@ -4,7 +4,7 @@ Benutzer und Einstellungen."""
 from __future__ import annotations
 
 import secrets
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta
 
 from ..timeplan import LOCAL_TZ
 from . import duty
@@ -33,7 +33,6 @@ from .domain import (
 )
 from .execution import (
     ExecutionError,
-    abort,
     add_ping,
     arrive,
     complete,
@@ -208,6 +207,7 @@ def driver_tours(s: Snapshot, driver_id: str) -> list[Tour]:
     """Touren des Fahrers: heute, laufende der Vortage, freigegebene der nächsten Tage."""
     ds = s.dataset
     today = ds.day
+    midnight = datetime.combine(today, time(0), tzinfo=LOCAL_TZ)
 
     def visible(t: Tour) -> bool:
         if t.driver_id != driver_id or t.status in (TourStatus.DRAFT, TourStatus.CANCELLED):
@@ -215,8 +215,8 @@ def driver_tours(s: Snapshot, driver_id: str) -> list[Tour]:
         day = t.service_date
         if day == today:
             return True
-        if day < today:
-            return t.status == TourStatus.IN_PROGRESS
+        if day < today:  # laufende bzw. über Mitternacht reichende Touren des Vortags
+            return t.status == TourStatus.IN_PROGRESS or t.planned_end > midnight
         return day <= today + timedelta(days=UPCOMING_DAYS) and t.status in RELEASED_STATUSES
 
     return sorted((t for t in ds.tours.values() if visible(t)), key=lambda t: t.planned_start)
@@ -550,14 +550,8 @@ def driver_incident(
         "other": "Meldung des Fahrers",
     }
     critical = data.kind in ("breakdown", "accident")
-    if data.kind == "breakdown" and tour.status == TourStatus.IN_PROGRESS:
-        abort(tour, t, "breakdown")
-        vehicle = ds.vehicles.get(tour.vehicle_id or "")
-        if vehicle is not None:
-            vehicle.availability = VehicleAvailability.BREAKDOWN
-            s.mark("vehicles", vehicle)
-        _save(s, tour)
-        _duty(s, tour, t, "available")
+    # Eine Panne bricht die Tour nicht ab: Die Disposition wird kritisch informiert, die Tour
+    # läuft nach der Behebung mit Verspätung weiter (Ankunft/Zustellung wie gewohnt melden).
     number = ds.next_number("incident")
     inc = Incident(
         id=f"R-{number:04d}",
@@ -684,7 +678,7 @@ def sim_control(clock: SimClock, action: str, speed: float | None, hhmm: str | N
 
 SCENARIOS = {
     "traffic": lambda m: Scenario(kind="delay", final_delay_minutes=m or 30.0),
-    "breakdown": lambda m: Scenario(kind="breakdown"),
+    "breakdown": lambda m: Scenario(kind="breakdown", event_minutes=m or 75.0),
     "gps_lost": lambda m: Scenario(kind="gps_lost", final_delay_minutes=2.0),
     "unplanned_stop": lambda m: Scenario(
         kind="unplanned_stop", event_minutes=m or 25.0, final_delay_minutes=m or 25.0
@@ -692,6 +686,10 @@ SCENARIOS = {
     "deviation": lambda m: Scenario(kind="deviation", final_delay_minutes=m or 12.0),
     "clear": lambda m: Scenario(),
 }
+
+
+#: Vorlauf, nach dem ein eingespieltes Ereignis bei einer laufenden Tour eintritt (min)
+SCENARIO_LEAD_MINUTES = 0.25
 
 
 def inject_scenario(s: Snapshot, tour_id: str, data: ScenarioIn) -> Tour:
@@ -714,9 +712,16 @@ def inject_scenario(s: Snapshot, tour_id: str, data: ScenarioIn) -> Tour:
         if live.phase in ("completed", "aborted"):
             raise TmsError("Tour ist bereits beendet bzw. ausgefallen", 409)
         set_resume_plan(tour, vehicle.type, s.now, s.config, remaining)
-        scenario.event_at_share = 0.02 if data.kind != "deviation" else 0.05
-        if tour.execution.resume is not None:
-            tour.execution.resume.scenario = scenario
+        resume = tour.execution.resume
+        if resume is not None:
+            # Ereignis zeitnah sichtbar machen: rund 15 s nach dem Einspielen (Realzeit-Demo),
+            # unabhängig von der Restdauer der Tour; Abweichungen brauchen eine Fahrstrecke
+            span = (
+                (resume.stops[-1].departure - resume.at).total_seconds() / 60 if resume.stops else 0
+            )
+            soon = SCENARIO_LEAD_MINUTES / max(span, 1.0)
+            scenario.event_at_share = min(0.02, soon) if data.kind != "deviation" else 0.05
+            resume.scenario = scenario
     tour.rev += 1
     tour.history.append(StatusChange(at=s.now, status="scenario", note=f"Simulation: {data.kind}"))
     _store_tour(s, tour)
@@ -871,6 +876,18 @@ def recent(at: datetime, minutes: float, now: datetime) -> bool:
 # --------------------------------------------------------------------------- Nachrichten
 
 MAX_MESSAGES_PER_DRIVER = 200
+
+
+def running_tour_id(s: Snapshot, driver_id: str) -> str | None:
+    """Tour des Fahrers, die jetzt in Ausführung ist (gemeldet oder simuliert)."""
+    for t in s.dataset.tours.values():
+        if t.driver_id != driver_id or t.status in (TourStatus.DRAFT, TourStatus.CANCELLED):
+            continue
+        if t.status == TourStatus.IN_PROGRESS or (
+            t.planned_start <= s.now and evaluate_tour(t, s.now, s.config).phase == "in_progress"
+        ):
+            return t.id
+    return None
 
 
 def _running_or_next_tour(s: Snapshot, driver_id: str) -> str | None:

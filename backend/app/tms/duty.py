@@ -156,18 +156,27 @@ def tour_entries(tour: Tour, until: datetime) -> list[DutyEntry]:
     kinds = {"drive": "driving", "break": "break", "service": "work"}
     out: list[DutyEntry] = []
     last_end = start
+
+    def add(at: datetime, activity: str) -> None:
+        if not out or out[-1].activity != activity:
+            out.append(DutyEntry(at=at, activity=activity, source="simulated"))
+
     for seg in timeline(tour):
-        if clock.breakdown_tau is not None and seg.t0 >= clock.breakdown_tau:
-            at = start + timedelta(minutes=clock.real(clock.breakdown_tau))
-            if at <= until:
-                out.append(DutyEntry(at=at, activity="available", source="simulated"))
-            return _tag(out, tour.id)
         at = start + timedelta(minutes=clock.real(seg.t0))
         if at > until:
             return _tag(out, tour.id)
         activity = kinds[seg.kind]
-        if not out or out[-1].activity != activity:
-            out.append(DutyEntry(at=at, activity=activity, source="simulated"))
+        add(at, activity)
+        halt = clock.stop_tau
+        if halt is not None and clock.stop_min > 0 and seg.t0 <= halt < seg.t1:
+            # ungeplanter Halt bzw. Panne: Stillstand als Bereitschaft (Warten auf Pannenhilfe),
+            # danach dieselbe Tätigkeit wie zuvor
+            stop_at = start + timedelta(minutes=clock.real(halt))
+            resume_at = stop_at + timedelta(minutes=clock.stop_min)
+            if stop_at <= until:
+                add(stop_at, "available")
+            if resume_at <= until:
+                add(resume_at, activity)
         last_end = start + timedelta(minutes=clock.real(seg.t1))
     if last_end <= until:
         out.append(DutyEntry(at=last_end, activity="rest", source="simulated"))
@@ -472,7 +481,11 @@ def evaluate(entries: list[DutyEntry], now: datetime) -> dict[str, object]:
     rest_state = "ok"
     if rest_deadline_regular is not None:
         latest = rest_deadline_reduced or rest_deadline_regular
-        if now > latest:
+        # Art. 8 Abs. 2: maßgeblich ist der rechtzeitige Beginn; eine vor Fristablauf begonnene,
+        # noch andauernde Ruhezeit ist kein Verstoß
+        if ongoing_rest is not None and ongoing_rest[0] <= latest:
+            pass
+        elif now > latest:
             rest_state = "violation"
         elif _min(now, latest) <= 60:
             rest_state = "warn"
@@ -482,7 +495,12 @@ def evaluate(entries: list[DutyEntry], now: datetime) -> dict[str, object]:
         violations.append("Lenkzeit ohne ausreichende Fahrtunterbrechung (heute)")
     if rest_state == "violation":
         violations.append("Tägliche Ruhezeit nicht rechtzeitig begonnen")
-    if weekly_deadline is not None and now > weekly_deadline:
+    weekly_begun = (
+        ongoing_rest is not None
+        and weekly_deadline is not None
+        and ongoing_rest[0] <= weekly_deadline
+    )
+    if weekly_deadline is not None and now > weekly_deadline and not weekly_begun:
         violations.append("Wöchentliche Ruhezeit überfällig")
 
     window_lo = now - timedelta(hours=24)

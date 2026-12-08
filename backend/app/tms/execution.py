@@ -232,6 +232,7 @@ def _evaluate_resumed(tour: Tour, at: datetime, config: TmsConfig) -> TourLive:
         events=live.events,
         position_source="simulated",
         since_break_minutes=round(since_break, 1),
+        resume_at=live.resume_at,
     )
 
 

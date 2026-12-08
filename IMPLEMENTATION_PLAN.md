@@ -77,7 +77,7 @@ Stand: Dezember 2026, Branch `feature/tms-phase-1`. Ausgangspunkt ist der Checkp
 
 ### Phasen 2–6 – umgesetzt ✅ (Branch `feature/tms-phases-2-6`)
 
-Die Phasen 2 bis 6 sind gemeinsam umgesetzt. Ausgenommen ist auf Wunsch des Auftraggebers das **API-Kostenmanagement**; das Modul bleibt als gekennzeichneter Platzhalter („geplant“) in der Navigation. Die Demo ist auf **2 Depots, 10 Fahrer und 12 Fahrzeuge** verkleinert, damit Abläufe überschaubar bleiben.
+Die Phasen 2 bis 6 sind gemeinsam umgesetzt. Ausgenommen ist auf Wunsch des Auftraggebers das **API-Kostenmanagement**; das Modul bleibt als gekennzeichneter Platzhalter („geplant“) in der Navigation. Die Demo ist bewusst überschaubar: zunächst **2 Depots, 10 Fahrer und 12 Fahrzeuge**; auf Wunsch des Auftraggebers (rund um die Uhr mindestens drei Fahrer unterwegs, „gerne auch mehr“) erweitert auf **14 Fahrzeuge und 20 Fahrer** im rollierenden Dienstplan mit Ruhetagen (ARCHITECTURE, Abschnitt 5.3).
 
 | Phase | Umgesetzt | Abweichung vom ursprünglichen Plan (Begründung) |
 |---|---|---|
@@ -89,7 +89,7 @@ Die Phasen 2 bis 6 sind gemeinsam umgesetzt. Ausgenommen ist auf Wunsch des Auft
 
 **Ergänzung Fahrergeräte:** Kopplung per sechsstelligem Code bzw. QR-Code (Demo: gemeinsame Sandbox von Disposition und Fahrergerät), Android-App mit Hintergrund-GPS (`android-app/`, Build über GitHub Actions, Verteilung über das Release `fahrer-app` und QR-Code zur Installationsseite), installierbare PWA. Fahrer-App mit Tourkarte, Navigationsübergabe, Offline-Puffer für Rückmeldungen und Positionen sowie Tätigkeitsprotokoll mit Lenk- und Ruhezeitanzeige (VO (EG) 561/2006, ArbZG; vereinfacht, kein Nachweis).
 
-**Abnahme (erfüllt):** 121 Backend-Tests, `ruff`, `prettier --check`, `eslint`, `tsc`, `next build` fehlerfrei; End-to-End-Durchlauf im Browser (Demo-Anmeldung, alle Module, Auftragsanlage, Auto-Planung mit Übernahme, Control Tower, Fahrer-App bis zur Zustellung) ohne Anwendungsfehler.
+**Abnahme (erfüllt):** 128 Backend-Tests, `ruff`, `prettier --check`, `eslint`, `tsc`, `next build` fehlerfrei; End-to-End-Durchlauf im Browser (Demo-Anmeldung, alle Module, Auftragsanlage, Auto-Planung mit Übernahme, Control Tower, Fahrer-App bis zur Zustellung) ohne Anwendungsfehler.
 
 ---
 

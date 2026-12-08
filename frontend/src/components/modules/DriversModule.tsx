@@ -28,7 +28,7 @@ import {
   Select,
   Textarea,
 } from "@/components/ui/Form";
-import { DeviceBadge, DeviceDetails } from "@/components/tms/DeviceStatus";
+import { DeviceBadge, DeviceDetails, LocationRequestButton } from "@/components/tms/DeviceStatus";
 import { MessageDialog } from "@/components/tms/Messages";
 import { DutyPanel } from "@/components/tms/DutyPanel";
 import { Dialog, Drawer } from "@/components/ui/Overlay";
@@ -576,6 +576,14 @@ export function DriversModule() {
                 Fahrergerät
               </h3>
               <DeviceDetails device={current.device} binding={current.device_binding} />
+              {can("dispatch") && current.device_binding && (
+                <LocationRequestButton
+                  driverId={current.id}
+                  device={current.device}
+                  onRefresh={drivers.reload}
+                  className="self-start"
+                />
+              )}
               {can("dispatch") && current.device_binding && (
                 <Button
                   size="sm"

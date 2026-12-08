@@ -7,7 +7,7 @@ Betriebsdaten liegen in getrennten Objekten (``source``) und werden nie vermisch
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, time
 
 from .domain import (
     AuditEntry,
@@ -19,6 +19,7 @@ from .domain import (
     Order,
     Proposal,
     Tour,
+    TourStatus,
     User,
     Vehicle,
 )
@@ -51,6 +52,22 @@ class Dataset:
 
     def tours_on(self, day: date) -> list[Tour]:
         return [t for t in self.tours.values() if t.service_date == day]
+
+    def tours_active_on(self, day: date) -> list[Tour]:
+        """Touren des Tages und frühere, die in den Tag hineinreichen (Übernacht-Touren im
+        Schichtbetrieb) oder laut Fahrer-App noch laufen."""
+        from ..timeplan import LOCAL_TZ
+
+        midnight = datetime.combine(day, time(0), tzinfo=LOCAL_TZ)
+        return [
+            t
+            for t in self.tours.values()
+            if t.service_date == day
+            or (
+                t.service_date < day
+                and (t.planned_end > midnight or t.status == TourStatus.IN_PROGRESS)
+            )
+        ]
 
     def tours_between(self, first: date, last: date) -> list[Tour]:
         return [t for t in self.all_tours() if first <= t.service_date <= last]

@@ -90,6 +90,8 @@ class TimeConfig:
     breaks_enabled: bool = True
     drive_limit_s: int = 270 * 60
     break_s: int = 45 * 60
+    # optional: Arbeitszeit (Lenken, Service) bis zur Pause (§ 4 ArbZG: höchstens 6 h)
+    work_limit_s: int | None = None
     max_shift_s: int | None = 600 * 60
     max_daily_drive_s: int = 540 * 60
     profile: SpeedProfile | None = None
@@ -198,6 +200,7 @@ def simulate(
     """Ereignissimulation einer Tour in der gegebenen Reihenfolge."""
     t = config.start
     drive_since_break = 0
+    work_since_break = 0
     stops: list[StopTiming] = []
     legs: list[LegTiming] = []
     breaks: list[BreakEvent] = []
@@ -210,6 +213,18 @@ def simulate(
             departure = t
             remaining = config.travel_seconds(base_duration_s[prev][node], departure)
             legs.append(LegTiming(prev, node, departure, remaining))
+            if (
+                config.breaks_enabled
+                and config.work_limit_s is not None
+                and work_since_break > 0
+                and work_since_break + remaining + round(service_minutes[node] * 60)
+                > config.work_limit_s
+            ):
+                # Pause vor der Abfahrt, damit Fahrt und nächster Service in den Arbeitsblock passen
+                breaks.append(BreakEvent(position - 1, t, config.break_s))
+                t += timedelta(seconds=config.break_s)
+                totals["break"] += config.break_s
+                drive_since_break = work_since_break = 0
             while config.breaks_enabled and drive_since_break + remaining > config.drive_limit_s:
                 part = config.drive_limit_s - drive_since_break
                 t += timedelta(seconds=part)
@@ -218,10 +233,11 @@ def simulate(
                 breaks.append(BreakEvent(position - 1, t, config.break_s))
                 t += timedelta(seconds=config.break_s)
                 totals["break"] += config.break_s
-                drive_since_break = 0
+                drive_since_break = work_since_break = 0
             t += timedelta(seconds=remaining)
             totals["drive"] += remaining
             drive_since_break += remaining
+            work_since_break += remaining
 
         arrival = t
         window = config.windows[node] if node < len(config.windows) else Window(None, None)
@@ -236,9 +252,11 @@ def simulate(
             if begin > window.end:
                 late = round(begin - window.end)
         if wait >= config.break_s and config.breaks_enabled:
-            drive_since_break = 0  # Wartezeit ohne Tätigkeit gilt als Fahrtunterbrechung
+            # Wartezeit ohne Tätigkeit gilt als Fahrtunterbrechung bzw. Ruhepause
+            drive_since_break = work_since_break = 0
 
         service = round(service_minutes[node] * 60)
+        work_since_break += service
         departure_time = service_start + timedelta(seconds=service)
         stops.append(StopTiming(node, arrival, service_start, departure_time, wait, late))
         totals["wait"] += wait

@@ -60,6 +60,16 @@ def today_lives(snapshot: Snapshot) -> dict[str, TourLive]:
     }
 
 
+def active_lives(snapshot: Snapshot) -> dict[str, TourLive]:
+    """Lagebild des Tages einschließlich Übernacht-Touren vom Vorabend (Live-Karte, Meldungen,
+    Ressourcen); Tageskennzahlen beruhen weiterhin auf today_lives (Einsatzdatum)."""
+    ds = snapshot.dataset
+    return {
+        t.id: evaluate_tour(t, snapshot.now, snapshot.config)
+        for t in sorted(ds.tours_active_on(ds.day), key=lambda t: (t.planned_start, t.id))
+    }
+
+
 def utilization(tour: Tour, dataset: Dataset) -> float:
     if tour.vehicle_id is None:
         return 0.0

@@ -33,6 +33,9 @@ from .geo import haversine_km, lerp, offset_midpoint
 DAILY_DRIVE_LIMIT_MIN = 540.0  # Art. 6 Abs. 1 VO (EG) Nr. 561/2006
 DRIVE_BLOCK_LIMIT_MIN = 270.0  # Art. 7 VO (EG) Nr. 561/2006
 DEVIATION_KM = 6.0
+# Panne: Standzeit bis zur Weiterfahrt (Pannenhilfe vor Ort), sofern das Szenario keine nennt.
+# Annahme für den Demonstrator; Touren werden nicht abgebrochen.
+BREAKDOWN_REPAIR_MINUTES = 75.0
 
 Point = tuple[float, float]
 
@@ -93,6 +96,7 @@ class TourLive:
     position_source: str = "simulated"  # simulated | gps | estimated
     off_route_km: float | None = None  # Abstand der GPS-Position von der Planstrecke
     since_break_minutes: float = 0.0
+    resume_at: datetime | None = None  # Weiterfahrt nach Panne (Stillstand)
 
     @property
     def window_violations(self) -> int:
@@ -168,9 +172,21 @@ class _Clock:
         s = tour.scenario
         self.duration = max(1e-6, _minutes(tour.planned_start, tour.planned_end))
         self.r = max(0.0, s.final_delay_minutes) / self.duration
-        self.stop_tau = s.event_at_share * self.duration if s.kind == "unplanned_stop" else None
-        self.stop_min = s.event_minutes if s.kind == "unplanned_stop" else 0.0
-        self.breakdown_tau = s.event_at_share * self.duration if s.kind == "breakdown" else None
+        # ungeplanter Halt und Panne: Stillstand, danach Weiterfahrt mit Verspätung
+        halt = s.kind in ("unplanned_stop", "breakdown")
+        self.breakdown = s.kind == "breakdown"
+        self.stop_tau = s.event_at_share * self.duration if halt else None
+        if self.stop_tau is not None:
+            # Halt bzw. Panne nicht mitten in der Fahrtunterbrechung: Die Pause bliebe sonst
+            # zerteilt und zählte nicht mehr (Art. 7 VO (EG) Nr. 561/2006)
+            for seg in timeline(tour):
+                if seg.kind == "break" and seg.t0 <= self.stop_tau < seg.t1:
+                    self.stop_tau = seg.t1
+        self.stop_min = (
+            ((s.event_minutes or BREAKDOWN_REPAIR_MINUTES) if self.breakdown else s.event_minutes)
+            if halt
+            else 0.0
+        )
 
     def real(self, tau: float) -> float:
         e = tau * (1 + self.r)
@@ -191,9 +207,13 @@ class _Clock:
                 tau = (e - self.stop_min) / (1 + self.r)
         else:
             tau = e / (1 + self.r)
-        if self.breakdown_tau is not None and tau >= self.breakdown_tau:
-            tau, stopped = self.breakdown_tau, True
         return min(tau, self.duration), stopped
+
+    def resume_minutes(self) -> float | None:
+        """Realzeit (min ab Planstart), zu der die Fahrt nach dem Halt weitergeht."""
+        if self.stop_tau is None:
+            return None
+        return self.stop_tau * (1 + self.r) + self.stop_min
 
 
 def _point(tour: Tour, seq: int) -> Point:
@@ -330,13 +350,12 @@ def evaluate(tour: Tour, at: datetime, config: TmsConfig) -> TourLive:
     )
 
     finished = tau >= clock.duration - 1e-6
-    broken = clock.breakdown_tau is not None and e > 0 and tau >= clock.breakdown_tau
+    # Panne: Fahrzeug steht bis zur Weiterfahrt; die Tour läuft danach verspätet weiter
+    broken = clock.breakdown and e > 0 and stopped
     if e <= 0:
         phase = "planned"
     elif finished:
         phase = "completed"
-    elif broken:
-        phase = "aborted"
     else:
         phase = "in_progress"
     current_delay = max(0.0, e - tau) if e > 0 else 0.0
@@ -385,10 +404,11 @@ def evaluate(tour: Tour, at: datetime, config: TmsConfig) -> TourLive:
             departure = None
             delay = clock.real(arr_tau) - arr_tau
         elif broken:
-            state = "blocked"
-            arrival = None
+            # Stillstand: ETA aus der erwarteten Weiterfahrt (Standzeit eingerechnet)
+            state = "open"
+            arrival = start + timedelta(minutes=clock.real(arr_tau))
             departure = None
-            delay = current_delay
+            delay = clock.real(arr_tau) - arr_tau
         else:
             state = "open"
             arrival = stop.planned_arrival + timedelta(minutes=current_delay)
@@ -399,8 +419,6 @@ def evaluate(tour: Tour, at: datetime, config: TmsConfig) -> TourLive:
             if stop.kind == "delivery"
             else None
         )
-        if state == "blocked" and stop.kind == "delivery":
-            ws = "late"
         stops.append(
             StopState(
                 sequence=k,
@@ -422,7 +440,7 @@ def evaluate(tour: Tour, at: datetime, config: TmsConfig) -> TourLive:
         )
 
     next_stop = next((st.sequence for st in stops if st.state in ("open", "current")), None)
-    eta_end = None if broken else (stops[-1].departure or stops[-1].arrival)
+    eta_end = stops[-1].departure or stops[-1].arrival
     if phase == "completed":
         eta_end = start + timedelta(minutes=clock.real(clock.duration))
 
@@ -502,6 +520,7 @@ def evaluate(tour: Tour, at: datetime, config: TmsConfig) -> TourLive:
         traveled_path=traveled,
         events=events,
         since_break_minutes=round(since_break_actual, 1),
+        resume_at=(start + timedelta(minutes=clock.resume_minutes() or 0.0) if broken else None),
     )
 
 

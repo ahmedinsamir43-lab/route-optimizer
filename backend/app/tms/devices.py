@@ -34,6 +34,12 @@ class DeviceSeen:
     last_seen: datetime | None = None
     last_position_at: datetime | None = None
     last_position_source: str | None = None
+    # letzter Gerätestandort (Standortfreigabe in der Fahrer-App, auch ohne laufende Tour)
+    lat: float | None = None
+    lng: float | None = None
+    accuracy_m: float | None = None
+    # Standortanfrage der Disposition, bis das Gerät eine Position sendet
+    location_requested_at: datetime | None = None
 
 
 def client_kind(header: str | None) -> str:
@@ -53,6 +59,7 @@ class DeviceRegistry:
         *,
         paired: bool = False,
         position_source: str | None = None,
+        position: tuple[float, float, float | None] | None = None,
         now: datetime | None = None,
     ) -> None:
         at = now or datetime.now(LOCAL_TZ)
@@ -70,6 +77,26 @@ class DeviceRegistry:
             if position_source is not None:
                 dev.last_position_at = at
                 dev.last_position_source = position_source
+            if position is not None:
+                dev.lat, dev.lng, dev.accuracy_m = position
+                dev.location_requested_at = None
+
+    def request_location(self, driver_id: str, now: datetime | None = None) -> datetime:
+        """Standortanfrage der Disposition vormerken (das Gerät fragt sie mit ab)."""
+        at = now or datetime.now(LOCAL_TZ)
+        with self._lock:
+            dev = self._by_driver.setdefault(driver_id, DeviceSeen(driver_id=driver_id))
+            dev.location_requested_at = at
+        return at
+
+    def location_request(self, driver_id: str) -> datetime | None:
+        with self._lock:
+            dev = self._by_driver.get(driver_id)
+            if dev is None or dev.location_requested_at is None:
+                return None
+            if (datetime.now(LOCAL_TZ) - dev.location_requested_at).total_seconds() > IDLE_SECONDS:
+                dev.location_requested_at = None  # unbeantwortet verfallen
+            return dev.location_requested_at
 
     def forget(self, driver_id: str) -> None:
         with self._lock:
@@ -106,4 +133,17 @@ class DeviceRegistry:
                 "gps_seconds_ago": gps_ago,
                 "gps_source": dev.last_position_source,
                 "gps_active": gps_ago is not None and gps_ago <= GPS_FRESH_SECONDS,
+                "position": (
+                    {
+                        "lat": dev.lat,
+                        "lng": dev.lng,
+                        "accuracy_m": dev.accuracy_m,
+                        "at": dev.last_position_at.isoformat() if dev.last_position_at else None,
+                    }
+                    if dev.lat is not None and dev.lng is not None
+                    else None
+                ),
+                "location_requested_at": (
+                    dev.location_requested_at.isoformat() if dev.location_requested_at else None
+                ),
             }

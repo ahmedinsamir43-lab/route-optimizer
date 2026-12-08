@@ -339,7 +339,7 @@ const EVENT_TEXT: Record<string, string> = {
   off_route: "weit abseits der geplanten Route",
   route_deviation: "Abweichung von der geplanten Route",
   gps_lost: "kein aktuelles GPS-Signal",
-  breakdown: "Fahrzeugausfall",
+  breakdown: "Panne – Fahrzeug steht",
   unplanned_stop: "ungeplanter Halt",
   not_started: "Tour nicht gestartet",
 };
@@ -368,6 +368,7 @@ function LiveBox({ tour: t, onMessage }: { tour: TourRow; onMessage?: () => void
           <AlertOctagon className="h-4 w-4" aria-hidden />
           {reasons.map((e) => EVENT_TEXT[e]).join(" · ")}
           {t.off_route_km ? ` (${Math.round(t.off_route_km)} km)` : ""}
+          {t.resume_at ? ` · Weiterfahrt ca. ${fmt.clock(t.resume_at)}` : ""}
         </p>
       )}
       <dl className="grid grid-cols-2 gap-x-3 gap-y-1 text-xs sm:grid-cols-4">

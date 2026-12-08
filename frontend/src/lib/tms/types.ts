@@ -115,6 +115,8 @@ export interface TourRow {
   position_source: string;
   /** Abstand der GPS-Position von der Planstrecke (km), nur bei gemeldeten Touren */
   off_route_km?: number | null;
+  /** Weiterfahrt nach Panne (Stillstand) */
+  resume_at?: string | null;
   service_date: string;
 }
 
@@ -179,6 +181,10 @@ export interface DeviceInfo {
   gps_seconds_ago: number | null;
   gps_source: string | null;
   gps_active: boolean;
+  /** letzter Gerätestandort (Standortfreigabe der Fahrer-App) */
+  position?: { lat: number; lng: number; accuracy_m: number | null; at: string | null } | null;
+  /** offene Standortanfrage der Disposition */
+  location_requested_at?: string | null;
 }
 
 /** Bestehende Kopplung eines Fahrergeräts (gespeichert; je Gerät höchstens ein Fahrer). */

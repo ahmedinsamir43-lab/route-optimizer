@@ -1,8 +1,11 @@
 "use client";
 
-import { Satellite, Smartphone } from "lucide-react";
+import { LocateFixed, Satellite, Smartphone } from "lucide-react";
+import { useEffect, useState } from "react";
 
+import { Button } from "@/components/ui/Form";
 import { Pill } from "@/components/ui/Pill";
+import { api, enc } from "@/lib/tms/api";
 import { fmt } from "@/lib/tms/format";
 import type { DeviceBindingInfo, DeviceInfo } from "@/lib/tms/types";
 
@@ -116,6 +119,13 @@ export function DeviceDetails({
         : `${device.gps_source === "simulator" ? "Simulator" : "Gerät"} · ${agoSeconds(device.gps_seconds_ago)}${device.gps_active ? "" : " (veraltet)"}`,
     ],
   ];
+  if (device.position)
+    rows.push([
+      "Standort",
+      `${device.position.lat.toFixed(4)}, ${device.position.lng.toFixed(4)}${
+        device.position.accuracy_m ? ` (± ${Math.round(device.position.accuracy_m)} m)` : ""
+      }`,
+    ]);
   if (device.paired_seconds_ago !== null)
     rows.push(["Gekoppelt", agoSeconds(device.paired_seconds_ago)]);
   return (
@@ -127,5 +137,81 @@ export function DeviceDetails({
         </div>
       ))}
     </dl>
+  );
+}
+
+/**
+ * Aktuellen Standort beim gekoppelten Gerät anfragen. Die Fahrer-App fragt alle 10 s nach
+ * offenen Anfragen und antwortet bei erteilter Standortfreigabe sofort; bis zur Antwort
+ * (höchstens 60 s) werden die Übersichtsdaten alle 3 s neu geladen.
+ */
+export function LocationRequestButton({
+  driverId,
+  device,
+  onRefresh,
+  className = "",
+}: {
+  driverId: string;
+  device: DeviceInfo | null | undefined;
+  onRefresh: () => void;
+  className?: string;
+}) {
+  const [request, setRequest] = useState<{ driverId: string; at: number } | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [timedOut, setTimedOut] = useState(false);
+  const pending = request?.driverId === driverId ? request : null;
+  const positionAt = device?.position?.at ? Date.parse(device.position.at) : 0;
+  const received = pending !== null && positionAt >= pending.at - 2_000;
+
+  useEffect(() => {
+    if (!pending || received) return;
+    const poll = window.setInterval(onRefresh, 3_000);
+    const stop = window.setTimeout(() => {
+      window.clearInterval(poll);
+      setTimedOut(true);
+    }, 60_000);
+    return () => {
+      window.clearInterval(poll);
+      window.clearTimeout(stop);
+    };
+  }, [pending, received, onRefresh]);
+
+  const ask = async () => {
+    setError(null);
+    setTimedOut(false);
+    try {
+      const r = await api<{ requested_at: string }>(
+        "POST",
+        `drivers/${enc(driverId)}/location/request`,
+        {},
+      );
+      setRequest({ driverId, at: Date.parse(r.requested_at) });
+      onRefresh();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  return (
+    <div className={`flex flex-col gap-1 ${className}`}>
+      <Button
+        size="sm"
+        onClick={() => void ask()}
+        disabled={pending !== null && !received && !timedOut}
+      >
+        <LocateFixed className="h-4 w-4" aria-hidden /> Standort anfragen
+      </Button>
+      <p role="status" className="text-[11px] text-fg-subtle">
+        {error
+          ? error
+          : !pending
+            ? null
+            : received
+              ? `Standort empfangen (${fmt.clock(device?.position?.at ?? null)}).`
+              : timedOut
+                ? "Keine Antwort – Fahrer-App vermutlich geschlossen oder Standortfreigabe aus."
+                : "Angefragt – Antwort in etwa 10 s, sofern die Fahrer-App geöffnet ist …"}
+      </p>
+    </div>
   );
 }

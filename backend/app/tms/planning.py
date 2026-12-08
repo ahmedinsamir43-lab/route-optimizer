@@ -39,6 +39,14 @@ from .domain import (
 )
 from .geo import haversine_km
 
+# Die Disposition plant die Fahrtunterbrechung mit Puffer vor Erreichen der zulässigen 4,5 h
+# Lenkzeit (Art. 7 VO (EG) Nr. 561/2006): Verkehrsbedingte Verzögerungen verlängern die
+# tatsächliche Lenkzeit, ohne dass die Pause dadurch zu spät liegt.
+PLAN_DRIVE_LIMIT_MINUTES = 240
+# ebenso die Ruhepause nach § 4 ArbZG (höchstens 6 h Arbeit am Stück, Laden und Entladen
+# eingeschlossen); die 45-min-Fahrtunterbrechung erfüllt zugleich die Ruhepause
+PLAN_WORK_LIMIT_MINUTES = 315
+
 
 @dataclass(frozen=True)
 class PlanStop:
@@ -191,6 +199,8 @@ def plan_tour(
     time_config = TimeConfig(
         start=start,
         windows=windows,
+        drive_limit_s=PLAN_DRIVE_LIMIT_MINUTES * 60,
+        work_limit_s=PLAN_WORK_LIMIT_MINUTES * 60,
         max_shift_s=None if max_shift_minutes is None else round(max_shift_minutes * 60),
     )
     reference_order = list(range(len(points)))
