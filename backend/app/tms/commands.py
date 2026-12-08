@@ -15,7 +15,7 @@ from datetime import date, datetime, timedelta
 from ..timeplan import LOCAL_TZ
 from .config import TmsConfig
 from .dataset import Dataset
-from .demo import local_dt, order_price
+from .demo import local_dt, order_price, time_window
 from .domain import (
     ACTIVE_TOUR_STATUSES,
     Absence,
@@ -173,8 +173,10 @@ def save_depot(s: Snapshot, data: DepotIn, depot_id: str | None = None) -> Depot
                 "active": data.active,
             }
         )
-    if depot.opening_from >= depot.opening_to:
-        raise TmsError("Öffnungszeit: Beginn muss vor dem Ende liegen", 422)
+    if depot.opening_from > depot.opening_to:
+        raise TmsError(
+            "Öffnungszeit: Beginn muss vor dem Ende liegen (gleiche Zeiten = rund um die Uhr)", 422
+        )
     ds.depots[depot.id] = depot
     s.mark("depots", depot)
     s.audit["entity_id"] = depot.id
@@ -308,8 +310,8 @@ def add_maintenance(s: Snapshot, vehicle_id: str, data: MaintenanceIn) -> Vehicl
 def save_driver(s: Snapshot, data: DriverIn, driver_id: str | None = None) -> Driver:
     ds = s.dataset
     _check_depot(ds, data.depot_id)
-    if data.shift_start >= data.shift_end:
-        raise TmsError("Schicht: Beginn muss vor dem Ende liegen", 422)
+    if data.shift_start == data.shift_end:
+        raise TmsError("Schicht: Beginn und Ende dürfen nicht gleich sein", 422)
     vehicle = None
     if data.vehicle_id is not None:
         vehicle = _get(ds.vehicles, data.vehicle_id, "Fahrzeug")
@@ -734,13 +736,14 @@ def check_resources(
         warnings.append(f"Fahrzeug {vehicle.plate} ist einem anderen Depot zugeordnet")
     if driver.depot_id != depot.id:
         warnings.append(f"{driver.name} ist einem anderen Depot zugeordnet")
-    shift_from, shift_to = local_dt(day, driver.shift_start), local_dt(day, driver.shift_end)
+    shift_from, shift_to = time_window(day, driver.shift_start, driver.shift_end)
     if start < shift_from or end > shift_to:
         warnings.append(
             f"Tour liegt außerhalb der Schicht von {driver.name} "
             f"({driver.shift_start}–{driver.shift_end} Uhr)"
         )
-    if start < local_dt(day, depot.opening_from) or end > local_dt(day, depot.opening_to):
+    open_from, open_to = time_window(day, depot.opening_from, depot.opening_to)
+    if start < open_from or end > open_to:
         warnings.append(
             f"Tour liegt außerhalb der Depotöffnungszeit ({depot.opening_from}–{depot.opening_to})"
         )

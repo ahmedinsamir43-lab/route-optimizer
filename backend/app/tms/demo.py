@@ -50,7 +50,15 @@ from .reference_data import (
     STREETS,
 )
 
-__all__ = ["Dataset", "SIM_DAY_START", "build_demo_dataset", "local_dt", "order_price"]
+__all__ = [
+    "Dataset",
+    "SIM_DAY_START",
+    "build_demo_dataset",
+    "local_dt",
+    "order_price",
+    "retime_open_orders",
+    "time_window",
+]
 
 # Fahrzeuge je Depot; die ersten fünf haben einen Stammfahrer, das sechste ist Reserve.
 VEHICLE_MIX = ["VAN35", "LKW75", "LKW75", "LKW12", "SZM40", "VAN35"]
@@ -61,18 +69,36 @@ LICENSES = {
     "C": ["B", "C1", "C"],
     "CE": ["B", "C1", "C", "CE"],
 }
-# Abfahrtszeiten am Demotag (lokal); die Simulationsuhr startet um SIM_DAY_START.
+# Schichtbetrieb rund um die Uhr: Abfahrten je Depot (Ortszeit), gegeneinander versetzt, sodass
+# zu jeder Tageszeit mindestens eine Tour unterwegs ist (Nacht-, Früh-, Tages-, Spätschicht).
+# Sonntags fahren nur Fahrzeuge bis 7,5 t zulässiger Gesamtmasse (Sonntagsfahrverbot nach
+# § 30 Abs. 3 StVO); gesetzliche Feiertage sind nicht berücksichtigt.
 TODAY_DEPARTURES = {
-    "D-KOE": ["05:30", "06:30", "07:30", "11:30"],
-    "D-FRA": ["06:00", "07:00", "09:30"],
+    "D-KOE": ["00:00", "06:00", "11:30", "17:30"],
+    "D-FRA": ["03:00", "08:30", "14:00", "20:00"],
 }
+# Schichtdauer ab 30 min vor Abfahrt (Arbeitszeit höchstens 10 h, § 3 ArbZG)
+SHIFT_LEAD_MIN = 30
+SHIFT_HOURS = 10
+TOUR_HOURS = (4.0, 8.5)  # Tourdauer: Lücken vermeiden, Schicht (10 h) einhalten
+TOUR_ATTEMPTS = 6
 UNPLANNED_ORDERS = 12
+# Startzeit der steuerbaren Simulationsuhr (feste Testtage); die Demo läuft sonst in Echtzeit
 SIM_DAY_START = time(10, 30)
+SMALL_VEHICLE_CLASSES = ("B", "C1")  # bis 7,5 t zGM
 
 
 def local_dt(day: date, hhmm: str | time) -> datetime:
     t = hhmm if isinstance(hhmm, time) else time.fromisoformat(hhmm)
     return datetime.combine(day, t, tzinfo=LOCAL_TZ)
+
+
+def time_window(day: date, start: str, end: str) -> tuple[datetime, datetime]:
+    """Zeitraum aus HH:MM-Angaben; Ende ≤ Beginn = über Mitternacht (gleich = 24 h)."""
+    a, b = local_dt(day, start), local_dt(day, end)
+    if b <= a:
+        b += timedelta(days=1)
+    return a, b
 
 
 def _floor15(dt: datetime) -> datetime:
@@ -118,6 +144,9 @@ class _Builder:
                 location=Location(
                     name=name, address=f"Logistikallee 1, {city}", city=city, lat=lat, lng=lng
                 ),
+                # Umschlag rund um die Uhr (gleiche Zeiten = 24 h geöffnet)
+                opening_from="00:00",
+                opening_to="00:00",
             )
         return out
 
@@ -184,8 +213,8 @@ class _Builder:
                         email=f"{first.lower()}.{last.lower()}@demo-logistik.example",
                         license_classes=LICENSES[vt.license_class],
                         depot_id=depot_id,
-                        shift_start="05:00",
-                        shift_end="15:00",
+                        shift_start="06:00",
+                        shift_end="16:00",
                         status=DriverStatus.AVAILABLE,
                         vehicle_id=vid,
                     )
@@ -385,20 +414,16 @@ class _Builder:
         tours: dict[str, Tour] = {}
         orders: dict[str, Order] = {}
         for depot_id, depot in depots.items():
-            fleet = [v for v in vehicles.values() if v.depot_id == depot_id and v.driver_id]
             departures = TODAY_DEPARTURES[depot_id]
-            for k, (vehicle, dep) in enumerate(zip(fleet, departures, strict=False)):
+            crews = self._crews(depot_id, vehicles, drivers)
+            for k, ((vehicle, driver), dep) in enumerate(zip(crews, departures, strict=False)):
                 number = f"T-{self.day:%y%m%d}-{depot_id[2:]}{k + 1}"
-                tour, tour_orders = self._tour(
-                    number,
-                    depot,
-                    vehicle,
-                    drivers[vehicle.driver_id or ""],
-                    by_depot[depot_id],
-                    local_dt(self.day, dep),
-                    self.rng.randint(3, 5),
-                    archived=False,
-                    time_limit_s=0.05,
+                start = local_dt(self.day, dep)
+                shift_from = start - timedelta(minutes=SHIFT_LEAD_MIN)
+                driver.shift_start = f"{shift_from:%H:%M}"
+                driver.shift_end = f"{shift_from + timedelta(hours=SHIFT_HOURS):%H:%M}"
+                tour, tour_orders = self._bounded_tour(
+                    number, depot, vehicle, driver, by_depot[depot_id], start
                 )
                 tours[tour.id] = tour
                 for o in tour_orders:
@@ -436,20 +461,90 @@ class _Builder:
         self._unplanned_orders(depots, customers, orders)
         return tours, orders
 
+    def _bounded_tour(
+        self,
+        number: str,
+        depot: Depot,
+        vehicle: Vehicle,
+        driver: Driver,
+        customers: list[Customer],
+        start: datetime,
+    ) -> tuple[Tour, list[Order]]:
+        """Tour, deren Dauer im Band TOUR_HOURS liegt (Schicht abdecken, Lücken vermeiden).
+
+        Zu kurze Touren erhalten einen Stopp mehr, zu lange einen weniger; nach
+        TOUR_ATTEMPTS Versuchen wird die Tour mit der geringsten Abweichung genommen.
+        """
+        low, high = (timedelta(hours=h) for h in TOUR_HOURS)
+        deliveries = self.rng.randint(4, 6)
+        seq = self.order_seq
+        best: tuple[timedelta, Tour, list[Order], int] | None = None
+        for _ in range(TOUR_ATTEMPTS):
+            self.order_seq = seq
+            tour, orders = self._tour(
+                number,
+                depot,
+                vehicle,
+                driver,
+                customers,
+                start,
+                deliveries,
+                archived=False,
+                time_limit_s=0.05,
+            )
+            span = tour.planned_end - tour.planned_start
+            miss = max(low - span, span - high, timedelta(0))
+            if best is None or miss < best[0]:
+                best = (miss, tour, orders, self.order_seq)
+            if not miss:
+                break
+            deliveries = max(2, min(9, deliveries + (1 if span < low else -1)))
+        assert best is not None
+        self.order_seq = best[3]
+        return best[1], best[2]
+
+    def _crews(
+        self, depot_id: str, vehicles: dict[str, Vehicle], drivers: dict[str, Driver]
+    ) -> list[tuple[Vehicle, Driver]]:
+        """Fahrzeug und Fahrer je Tour; sonntags nur Fahrzeuge bis 7,5 t (§ 30 Abs. 3 StVO)."""
+        sunday = self.day.weekday() == 6
+        fleet = [v for v in vehicles.values() if v.depot_id == depot_id]
+        if sunday:
+            fleet = [v for v in fleet if v.type.license_class in SMALL_VEHICLE_CLASSES]
+        else:
+            fleet = [v for v in fleet if v.driver_id]
+        staff = [d for d in drivers.values() if d.depot_id == depot_id]
+        used: set[str] = set()
+        crews: list[tuple[Vehicle, Driver]] = []
+        for vehicle in fleet:
+            fit = [
+                d
+                for d in staff
+                if d.id not in used and vehicle.type.license_class in d.license_classes
+            ]
+            # bevorzugt der Stammfahrer, sonst der erste Fahrer mit passender Fahrerlaubnis
+            driver = next((d for d in fit if d.id == vehicle.driver_id), fit[0] if fit else None)
+            if driver is not None:
+                used.add(driver.id)
+                crews.append((vehicle, driver))
+        return crews
+
     def _assign_scenarios(self, tours: dict[str, Tour]) -> None:
+        # Sondersituationen bevorzugt auf Touren, die zur Startzeit der Simulationsuhr laufen
+        # (feste Testtage), übrige über den Tag verteilt
         sim_start = local_dt(self.day, SIM_DAY_START)
-        running = [t for t in tours.values() if t.planned_start < sim_start < t.planned_end]
-        running.sort(key=lambda t: t.id)
-        self.rng.shuffle(running)
+        ordered = sorted(tours.values(), key=lambda t: t.id)
+        self.rng.shuffle(ordered)
+        ordered.sort(key=lambda t: not (t.planned_start < sim_start < t.planned_end))
         specials = [
-            Scenario(kind="delay", final_delay_minutes=self.rng.uniform(50, 70)),
-            Scenario(kind="delay", final_delay_minutes=self.rng.uniform(14, 22)),
             Scenario(kind="breakdown", event_at_share=0.55),
+            Scenario(kind="delay", final_delay_minutes=self.rng.uniform(50, 70)),
             Scenario(kind="gps_lost", event_at_share=0.5, final_delay_minutes=4),
+            Scenario(kind="delay", final_delay_minutes=self.rng.uniform(14, 22)),
         ]
         for tour in tours.values():
             tour.scenario = Scenario(final_delay_minutes=self.rng.uniform(0, 6))
-        for tour, scenario in zip(running, specials, strict=False):
+        for tour, scenario in zip(ordered, specials, strict=False):
             tour.scenario = scenario
 
     def _unplanned_orders(
@@ -491,6 +586,33 @@ class _Builder:
                     StatusChange(at=created + timedelta(minutes=15), status=order.status)
                 )
             orders[order.id] = order
+
+
+def retime_open_orders(ds: Dataset, now: datetime) -> None:
+    """Offene, noch nicht disponierte Aufträge des Tages auf die kommenden Stunden legen.
+
+    Die Demodaten entstehen einmal je Tag; in Echtzeit lägen die Lieferfenster sonst teils
+    in der Vergangenheit. Fenster beginnen frühestens 2 h nach ``now`` (3 h breit, im
+    Stundenabstand), Abholfenster 4 h bis 1 h davor.
+    """
+    first = _ceil15(now + timedelta(hours=2))
+    pending = sorted(
+        (
+            o
+            for o in ds.orders.values()
+            if o.tour_id is None
+            and o.status in (OrderStatus.NEW, OrderStatus.OPEN)
+            and o.delivery_window is not None
+            and o.delivery_window.start.date() == ds.day
+        ),
+        key=lambda o: o.id,
+    )
+    for k, order in enumerate(pending):
+        start = first + timedelta(hours=k)
+        order.delivery_window = TimeWindow(start=start, end=start + timedelta(hours=3))
+        order.pickup_window = TimeWindow(
+            start=start - timedelta(hours=4), end=start - timedelta(hours=1)
+        )
 
 
 def _by_depot(customers: dict[str, Customer]) -> dict[str, list[Customer]]:

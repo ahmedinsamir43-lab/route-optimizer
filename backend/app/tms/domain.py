@@ -218,6 +218,21 @@ class DutyEntry(BaseModel):
     tour_id: str | None = None
 
 
+class DeviceBinding(BaseModel):
+    """Kopplung eines Fahrergeräts (je Fahrer höchstens eines, je Gerät höchstens ein Fahrer)."""
+
+    id: str  # Kennung der Kopplung, steht im Sitzungstoken des Geräts
+    device_id: str | None = None  # zufällige Gerätekennung der App (kein Hardwaremerkmal)
+    client: str = "unknown"  # android | browser | unknown
+    paired_at: datetime
+
+
+class DeviceRevocation(BaseModel):
+    id: str  # Kennung der beendeten Kopplung
+    reason: str  # unpaired | replaced | moved
+    at: datetime
+
+
 class Driver(BaseModel):
     id: str
     name: str
@@ -235,6 +250,8 @@ class Driver(BaseModel):
     active: bool = True
     notes: str | None = None
     duty_log: list[DutyEntry] = Field(default_factory=list)  # Tätigkeitsprotokoll (35 Tage)
+    device: DeviceBinding | None = None
+    revoked_devices: list[DeviceRevocation] = Field(default_factory=list)
 
     def absence_on(self, day: date) -> Absence | None:
         return next((a for a in self.absences if a.start <= day <= a.end), None)

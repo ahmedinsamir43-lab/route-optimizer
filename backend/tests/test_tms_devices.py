@@ -10,6 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.timeplan import LOCAL_TZ
+from app.tms.auth import verify_token
 from app.tms.devices import DeviceRegistry, client_kind
 from app.tms.runtime import MemoryPersistence, Runtime, set_runtime
 
@@ -111,3 +112,82 @@ def test_pairing_confirmation_and_device_status(client: TestClient) -> None:
     other = next(d for d in overview["drivers"] if d["id"] != did)["id"]
     client.get(f"/api/tms/driver/tours?driver_id={other}", headers=hd)
     assert _device(client.get("/api/tms/drivers", headers=hd).json()["drivers"], other) is None
+
+
+def _pair(client: TestClient, hd: dict[str, str], did: str, device: str | None) -> dict[str, str]:
+    code = client.post("/api/tms/auth/pair", headers=hd, json={"driver_id": did}).json()["code"]
+    headers = {"X-TMS-Client": "android-app"}
+    if device:
+        headers["X-TMS-Device"] = device
+    r = client.post("/api/tms/auth/pair/redeem", json={"code": code}, headers=headers)
+    assert r.status_code == 200, r.text
+    out = {"Authorization": f"Bearer {r.json()['token']}", "X-TMS-Client": "android-app"}
+    if device:
+        out["X-TMS-Device"] = device
+    return out
+
+
+def _tours(client: TestClient, hdr: dict[str, str]):  # noqa: ANN202
+    return client.get("/api/tms/driver/tours", headers=hdr)
+
+
+def _binding(client: TestClient, hd: dict[str, str], did: str) -> dict | None:
+    rows = client.get("/api/tms/drivers", headers=hd).json()["drivers"]
+    return next(d for d in rows if d["id"] == did)["device_binding"]
+
+
+def test_one_driver_per_device_and_unpair(client: TestClient, runtime: Runtime) -> None:
+    hd = _demo(client)
+    drivers = [d["id"] for d in client.get("/api/tms/drivers", headers=hd).json()["drivers"]]
+    a, b = drivers[0], drivers[1]
+    phone = "phone-" + secrets.token_hex(8)
+
+    ha = _pair(client, hd, a, phone)
+    assert _tours(client, ha).status_code == 200
+    assert _binding(client, hd, a)["client"] == "android"
+
+    # dasselbe Handy mit einem zweiten Fahrer koppeln: Kopplung mit Fahrer A endet
+    hb = _pair(client, hd, b, phone)
+    assert _tours(client, hb).status_code == 200
+    r = _tours(client, ha)
+    assert r.status_code == 401 and "anderen Fahrer" in r.json()["detail"]
+    assert r.headers["X-TMS-Reason"] == "device-unpaired"
+    assert (
+        _binding(client, hd, a) is None
+        and _device(client.get("/api/tms/drivers", headers=hd).json()["drivers"], a) is None
+    )
+
+    # Fahrer B mit einem anderen Handy koppeln: das erste Handy verliert die Sitzung
+    hb2 = _pair(client, hd, b, "phone-" + secrets.token_hex(8))
+    r = _tours(client, hb)
+    assert r.status_code == 401 and "anderen Gerät" in r.json()["detail"]
+    assert _tours(client, hb2).status_code == 200
+
+    # Entkoppeln durch die Disposition
+    r = client.post(f"/api/tms/drivers/{b}/device/unpair", headers=hd)
+    assert r.status_code == 200, r.text
+    r = _tours(client, hb2)
+    assert r.status_code == 401 and "Disposition" in r.json()["detail"]
+    assert _binding(client, hd, b) is None
+    assert _device(client.get("/api/tms/drivers", headers=hd).json()["drivers"], b) is None
+    assert client.post(f"/api/tms/drivers/{b}/device/unpair", headers=hd).status_code == 409
+    sandbox = runtime.demo._sandboxes[verify_token(hd["Authorization"][7:]).sid]
+    assert [e.action for e in sandbox.dataset.audit][-1] == "device_unpair"
+
+    # Fahrersitzung darf nicht entkoppeln
+    hc = _pair(client, hd, a, None)
+    assert client.post(f"/api/tms/drivers/{a}/device/unpair", headers=hc).status_code == 403
+
+
+def test_binding_adopted_by_fresh_sandbox(client: TestClient, runtime: Runtime) -> None:
+    hd = _demo(client)
+    did = client.get("/api/tms/drivers", headers=hd).json()["drivers"][2]["id"]
+    phone = "phone-" + secrets.token_hex(8)
+    hdr = _pair(client, hd, did, phone)
+    # Sandbox verwerfen (wie nach Neustart der Instanz): Token gilt weiter, Kopplung wird übernommen
+    sid = verify_token(hd["Authorization"][7:]).sid
+    runtime.demo._sandboxes.pop(sid)
+    assert _tours(client, hdr).status_code == 200
+    ws = runtime.demo._sandboxes[sid]
+    assert ws.dataset.drivers[did].device is not None
+    assert ws.dataset.drivers[did].device.device_id == phone

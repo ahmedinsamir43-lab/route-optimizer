@@ -11,7 +11,7 @@ import {
   Wand2,
 } from "lucide-react";
 import { useRouter, useSearchParams } from "next/navigation";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { PageHeader } from "@/components/shell/AppShell";
 import { ProposalView } from "@/components/tms/ProposalView";
@@ -40,9 +40,10 @@ import { useSession } from "@/lib/tms/session";
 import type { DispatchData, Proposal, TourRow } from "@/lib/tms/types";
 import { TourBuilder } from "./TourBuilder";
 
-const FROM_H = 5;
-const TO_H = 22;
+const FROM_H = 0;
+const TO_H = 24;
 const SPAN_MIN = (TO_H - FROM_H) * 60;
+const LABEL_PX = 208; // Breite der Ressourcenspalte (w-52)
 
 function minuteOfDay(iso: string): number {
   const parts = new Intl.DateTimeFormat("de-DE", {
@@ -67,6 +68,17 @@ function pos(iso: string, day: string): number {
 function hhmmToPct(hhmm: string): number {
   const [h, m] = hhmm.split(":").map(Number);
   return Math.min(100, Math.max(0, ((h * 60 + m - FROM_H * 60) / SPAN_MIN) * 100));
+}
+
+/** Schichtbalken; eine Schicht über Mitternacht wird in zwei Abschnitte geteilt. */
+function shiftSegments(start: string, end: string): [number, number][] {
+  const a = hhmmToPct(start);
+  const b = hhmmToPct(end);
+  if (b > a) return [[a, b]];
+  return [
+    [a, 100],
+    [0, b],
+  ];
 }
 
 function barTone(t: TourRow) {
@@ -120,31 +132,44 @@ function Gantt({
             tours: tours.filter((t) => t.driver?.id === d.id),
           }));
   const nowPct = berlinDate(nowIso) === data.date ? pos(nowIso, data.date) : null;
+  // 24-h-Zeitleiste: beim Öffnen bzw. Tageswechsel zur aktuellen Uhrzeit scrollen
+  const scroller = useRef<HTMLDivElement>(null);
+  const scrolledFor = useRef<string | null>(null);
+  useEffect(() => {
+    const el = scroller.current;
+    if (!el || scrolledFor.current === data.date) return;
+    scrolledFor.current = data.date;
+    if (nowPct === null) return;
+    const track = el.scrollWidth - LABEL_PX;
+    el.scrollLeft = Math.max(0, LABEL_PX + (track * nowPct) / 100 - el.clientWidth / 2);
+  }, [data.date, nowPct]);
   const hours = Array.from({ length: TO_H - FROM_H + 1 }, (_, i) => FROM_H + i);
 
   return (
-    <div className="overflow-x-auto">
-      <div className="min-w-[860px]">
+    <div ref={scroller} className="overflow-x-auto">
+      <div className="min-w-[1240px]">
         <div className="flex border-b border-line text-[10px] text-fg-subtle">
-          <div className="w-52 shrink-0 px-3 py-1.5">
+          <div className="sticky left-0 z-30 w-52 shrink-0 bg-surface px-3 py-1.5">
             {mode === "vehicle" ? "Fahrzeug" : "Fahrer"}
           </div>
           <div className="relative h-6 flex-1">
-            {hours.map((h) => (
-              <span
-                key={h}
-                className="absolute top-1.5 -translate-x-1/2 tabular-nums"
-                style={{ left: `${((h - FROM_H) / (TO_H - FROM_H)) * 100}%` }}
-              >
-                {String(h).padStart(2, "0")}
-              </span>
-            ))}
+            {hours
+              .filter((h) => h % 2 === 0)
+              .map((h) => (
+                <span
+                  key={h}
+                  className="absolute top-1.5 -translate-x-1/2 tabular-nums"
+                  style={{ left: `${((h - FROM_H) / (TO_H - FROM_H)) * 100}%` }}
+                >
+                  {String(h).padStart(2, "0")}
+                </span>
+              ))}
           </div>
         </div>
         {rows.length === 0 && <EmptyState title="Keine Ressourcen" hint="Depotfilter anpassen." />}
         {rows.map((r) => (
           <div key={r.id} className="flex border-b border-line/60 last:border-0">
-            <div className="w-52 shrink-0 px-3 py-2">
+            <div className="sticky left-0 z-30 w-52 shrink-0 bg-surface px-3 py-2">
               <p className="truncate text-xs font-medium text-fg">{r.label}</p>
               <p className="truncate text-[10px] text-fg-subtle">{r.sub}</p>
             </div>
@@ -157,17 +182,16 @@ function Gantt({
                   aria-hidden
                 />
               ))}
-              {r.shift && (
-                <span
-                  className="absolute inset-y-1 rounded bg-surface-2/80"
-                  style={{
-                    left: `${hhmmToPct(r.shift[0])}%`,
-                    width: `${Math.max(0, hhmmToPct(r.shift[1]) - hhmmToPct(r.shift[0]))}%`,
-                  }}
-                  title={`Schicht ${r.shift[0]}–${r.shift[1]}`}
-                  aria-hidden
-                />
-              )}
+              {r.shift &&
+                shiftSegments(r.shift[0], r.shift[1]).map(([from, to]) => (
+                  <span
+                    key={from}
+                    className="absolute inset-y-1 rounded bg-surface-2/80"
+                    style={{ left: `${from}%`, width: `${Math.max(0, to - from)}%` }}
+                    title={`Schicht ${r.shift?.[0]}–${r.shift?.[1]}`}
+                    aria-hidden
+                  />
+                ))}
               {r.blocked && (
                 <span className="absolute inset-1 flex items-center justify-center rounded border border-dashed border-line-strong bg-surface-3/40 text-[11px] text-fg-subtle">
                   {r.blocked}

@@ -110,6 +110,9 @@ function useTracking(tour: DriverTour | null, query: string, onSent: (msg: strin
   );
   const [last, setLast] = useState<string | null>(null);
   const [position, setPosition] = useState<[number, number] | null>(null);
+  // Diagnose: letzter Standort des Geräts (auch wenn noch nicht gesendet) und letzter Fehler
+  const [fix, setFix] = useState<GpsFix | null>(null);
+  const [gpsError, setGpsError] = useState<string | null>(null);
   const simPos = useRef<[number, number] | null>(null);
   const lastSent = useRef(0);
   const lastShown = useRef(0);
@@ -138,6 +141,8 @@ function useTracking(tour: DriverTour | null, query: string, onSent: (msg: strin
       if (now - lastShown.current >= 3_000) {
         lastShown.current = now;
         setPosition([lat, lng]);
+        setFix({ at: new Date(now).toISOString(), accuracy: accuracy ?? null, source });
+        setGpsError(null);
       }
       if (now - lastSent.current < POSITION_INTERVAL_MS) return;
       lastSent.current = now;
@@ -169,6 +174,7 @@ function useTracking(tour: DriverTour | null, query: string, onSent: (msg: strin
         },
         (loc, err) => {
           if (err) {
+            setGpsError(`${err.code ?? "Fehler"}: ${err.message}`);
             onSent(
               err.code === "NOT_AUTHORIZED"
                 ? "Standortberechtigung fehlt. Bitte in den App-Einstellungen „Immer zulassen“ wählen."
@@ -187,6 +193,7 @@ function useTracking(tour: DriverTour | null, query: string, onSent: (msg: strin
           else watcher = id;
         },
         (e: unknown) => {
+          setGpsError(e instanceof Error ? e.message : String(e));
           onSent(`Hintergrund-GPS nicht verfügbar: ${e instanceof Error ? e.message : String(e)}`);
           setMode("off");
         },
@@ -201,6 +208,7 @@ function useTracking(tour: DriverTour | null, query: string, onSent: (msg: strin
       const id = navigator.geolocation.watchPosition(
         (p) => handle(p.coords.latitude, p.coords.longitude, "driver_app", p.coords.accuracy),
         (err) => {
+          setGpsError(`${GEO_ERRORS[err.code] ?? "Fehler"}: ${err.message}`);
           if (err.code === err.PERMISSION_DENIED) {
             onSent(
               "Standortfreigabe verweigert. Bitte in den Browser- bzw. Handy-Einstellungen den Standort für diese Seite erlauben.",
@@ -236,7 +244,105 @@ function useTracking(tour: DriverTour | null, query: string, onSent: (msg: strin
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mode, tourId, query, simTarget, setMode]);
 
-  return { mode, setMode, last, position: mode === "off" ? null : position };
+  return {
+    mode,
+    setMode,
+    last,
+    position: mode === "off" ? null : position,
+    fix: mode === "off" ? null : fix,
+    gpsError: mode === "off" ? null : gpsError,
+  };
+}
+
+interface GpsFix {
+  at: string;
+  accuracy: number | null;
+  source: "driver_app" | "simulator";
+}
+
+const GEO_ERRORS: Record<number, string> = {
+  1: "Keine Berechtigung",
+  2: "Position nicht ermittelbar",
+  3: "Zeitüberschreitung",
+};
+
+const PERMISSION_LABEL: Record<string, string> = {
+  granted: "erteilt",
+  denied: "verweigert",
+  prompt: "noch nicht gefragt",
+};
+
+/**
+ * GPS-Diagnose: Berechtigung, letzter Standort, Übertragung an die Disposition. Hilft beim
+ * Eingrenzen, warum die Live-Karte keine Position zeigt (Gerät, Netz oder Server).
+ */
+function GpsDiagnostics({
+  fix,
+  gpsError,
+  tourId,
+  native,
+}: {
+  fix: GpsFix | null;
+  gpsError: string | null;
+  tourId: string;
+  native: boolean;
+}) {
+  const outbox = useOutbox();
+  const [permission, setPermission] = useState<string>("unbekannt");
+  useEffect(() => {
+    if (native || !navigator.permissions?.query) return;
+    let status: PermissionStatus | null = null;
+    const update = () => status && setPermission(PERMISSION_LABEL[status.state] ?? status.state);
+    navigator.permissions
+      .query({ name: "geolocation" })
+      .then((s) => {
+        status = s;
+        update();
+        s.addEventListener("change", update);
+      })
+      .catch(() => undefined);
+    return () => status?.removeEventListener("change", update);
+  }, [native]);
+  const pending = outbox.items.reduce(
+    (n, i) => n + (i.kind === "positions" && i.tourId === tourId ? i.points.length : 0),
+    0,
+  );
+  const rejected = [...outbox.rejected].reverse().find((r) => r.label === "Positionsmeldungen");
+  const rows: [string, string][] = [
+    [
+      "Berechtigung",
+      native ? "über die Android-Einstellungen der App (Standort: „Immer zulassen“)" : permission,
+    ],
+    [
+      "Sichere Verbindung",
+      typeof window !== "undefined" && window.isSecureContext ? "ja" : "nein (GPS gesperrt)",
+    ],
+    [
+      "Letzter Standort",
+      fix
+        ? `${fmt.clock(fix.at)}${fix.accuracy !== null ? ` · ±${Math.round(fix.accuracy)} m` : ""}${fix.source === "simulator" ? " (simuliert)" : ""}`
+        : "noch keiner empfangen",
+    ],
+    ["Übertragen", outbox.lastSync ? `zuletzt ${fmt.clock(outbox.lastSync)}` : "noch nichts"],
+    ["Ausstehend", `${pending} Position(en)${outbox.online ? "" : " · offline"}`],
+  ];
+  if (gpsError) rows.push(["GPS-Fehler", gpsError]);
+  if (rejected) rows.push(["Abgelehnt", `${fmt.clock(rejected.at)} · ${rejected.message}`]);
+  return (
+    <details className="rounded-xl border border-line px-3 py-2 text-[11px]">
+      <summary className="cursor-pointer text-fg-muted">GPS-Diagnose</summary>
+      <dl className="mt-2 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
+        {rows.map(([k, v]) => (
+          <div key={k} className="contents">
+            <dt className="text-fg-subtle">{k}</dt>
+            <dd className={k === "GPS-Fehler" || k === "Abgelehnt" ? "text-bad-text" : "text-fg"}>
+              {v}
+            </dd>
+          </div>
+        ))}
+      </dl>
+    </details>
+  );
 }
 
 function StopCard({
@@ -818,6 +924,14 @@ function TourView({
               aria-label="Übertragung aktiv"
             />
           )}
+          {tracking.mode !== "off" && (
+            <GpsDiagnostics
+              fix={tracking.fix}
+              gpsError={tracking.gpsError}
+              tourId={tour.id}
+              native={native}
+            />
+          )}
         </section>
       )}
 
@@ -1059,7 +1173,7 @@ function InstallHint() {
 
 /** Fahrer-App: Touren des Fahrers, Stoppabwicklung, Tätigkeit, Standort, Meldungen. */
 export function DriverApp() {
-  const { session, principal, ready, error, retry, can, loginDemo, logout, redeemCode } =
+  const { session, principal, ready, error, retry, can, loginDemo, logout, redeemCode, notice } =
     useSession();
   const native = useNativeApp();
   const [codeError, setCodeError] = useState<string | null>(null);
@@ -1172,7 +1286,7 @@ export function DriverApp() {
       ) : error && !principal ? (
         <ErrorState message={error} onRetry={retry} />
       ) : !principal ? (
-        <DriverStart initialError={codeError} />
+        <DriverStart key={codeError ?? notice ?? ""} initialError={codeError ?? notice} />
       ) : !allowed ? (
         <EmptyState
           title="Kein Zugriff auf die Fahrer-App"

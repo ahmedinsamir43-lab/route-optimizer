@@ -3,7 +3,8 @@
 import { Satellite, Smartphone } from "lucide-react";
 
 import { Pill } from "@/components/ui/Pill";
-import type { DeviceInfo } from "@/lib/tms/types";
+import { fmt } from "@/lib/tms/format";
+import type { DeviceBindingInfo, DeviceInfo } from "@/lib/tms/types";
 
 /** Zeitabstand in Sekunden → „gerade eben“, „vor 3 min“ … */
 export function agoSeconds(s: number): string {
@@ -21,7 +22,23 @@ const CLIENT: Record<DeviceInfo["client"], string> = {
 };
 
 /** Kurzanzeige: Fahrergerät verbunden / zuletzt aktiv / kein Gerät, dazu GPS-Symbol. */
-export function DeviceBadge({ device }: { device: DeviceInfo | null | undefined }) {
+export function DeviceBadge({
+  device,
+  binding,
+}: {
+  device: DeviceInfo | null | undefined;
+  binding?: DeviceBindingInfo | null;
+}) {
+  if (!device && binding) {
+    return (
+      <Pill
+        tone="idle"
+        title={`${CLIENT[binding.client]} gekoppelt, seit dem Serverstart nicht gemeldet`}
+      >
+        Gekoppelt · getrennt
+      </Pill>
+    );
+  }
   if (!device) {
     return (
       <Pill tone="idle" title="Kein Fahrergerät gekoppelt oder seit dem Serverstart nicht gemeldet">
@@ -55,8 +72,14 @@ export function DeviceBadge({ device }: { device: DeviceInfo | null | undefined 
 }
 
 /** Ausführliche Angaben (Fahrerdetails, Live-Karte). */
-export function DeviceDetails({ device }: { device: DeviceInfo | null | undefined }) {
-  if (!device) {
+export function DeviceDetails({
+  device,
+  binding,
+}: {
+  device: DeviceInfo | null | undefined;
+  binding?: DeviceBindingInfo | null;
+}) {
+  if (!device && !binding) {
     return (
       <p className="flex items-center gap-1.5 text-xs text-fg-muted">
         <Smartphone className="h-3.5 w-3.5" aria-hidden /> Kein Fahrergerät verbunden. Koppeln über
@@ -64,6 +87,17 @@ export function DeviceDetails({ device }: { device: DeviceInfo | null | undefine
       </p>
     );
   }
+  if (!device && binding) {
+    return (
+      <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs">
+        <dt className="text-fg-subtle">Fahrergerät</dt>
+        <dd className="text-fg">{CLIENT[binding.client]} · seit dem Serverstart nicht gemeldet</dd>
+        <dt className="text-fg-subtle">Gekoppelt</dt>
+        <dd className="text-fg">{fmt.dateTime(binding.paired_at)}</dd>
+      </dl>
+    );
+  }
+  if (!device) return null;
   const rows: [string, string][] = [
     [
       "Fahrergerät",

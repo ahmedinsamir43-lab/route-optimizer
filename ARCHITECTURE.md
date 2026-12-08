@@ -70,7 +70,7 @@ Die API-Schicht arbeitet ausschließlich gegen `Runtime.snapshot()`. Die Datenha
 |---|---|---|
 | Kennzeichnung | `meta.source = "demo"`, `meta.simulated = true`, Badge „DEMO“ | `meta.source = "live"`, Badge „Betrieb“ |
 | Datenbestand | eigene Sandbox je Browsersitzung (Kopie des deterministischen Datensatzes; Verwerfen nach 4 h Inaktivität) | gemeinsamer Bestand, jede Änderung sofort gespeichert |
-| Uhr | Simulationsuhr (Start 10:30 Uhr, Pause, Tempo, Zeitsprung, Zurücksetzen) | Echtzeit |
+| Uhr | Echtzeit (Demodaten des Kalendertags, Schichtbetrieb rund um die Uhr; Zurücksetzen möglich). Nur in Tests mit festem Tag: steuerbare Simulationsuhr ab 10:30 Uhr | Echtzeit |
 | Anmeldung | ohne Passwort, Rolle frei wählbar | E-Mail und Passwort; Konten verwaltet der Administrator |
 
 Beide Bereiche nutzen getrennte Objekte und Speicher; ein Sitzungstoken ist an genau einen Bereich gebunden.
@@ -164,7 +164,7 @@ Offene Aufträge eines Depots und Tages werden als Capacitated Vehicle Routing P
 ### 5.1 Datengenerierung
 
 - **Determinismus:** Der Zufallsgenerator wird aus Seed und Datum initialisiert. Gleiche Eingaben erzeugen identische Daten (getestet).
-- **Umfang (bewusst überschaubar):** 2 Depots (Köln, Frankfurt am Main), 7 Kunden, 12 Fahrzeuge, 10 Fahrer, 7 Touren und rund 40 Aufträge am Betriebstag (einschließlich ungeplanter, dringender und neuer Aufträge) sowie 35 Tage Historie ohne Sonntage.
+- **Umfang (bewusst überschaubar):** 2 Depots (Köln, Frankfurt am Main), 7 Kunden, 12 Fahrzeuge, 10 Fahrer, 8 Touren im Schichtbetrieb rund um die Uhr und rund 50 Aufträge am Betriebstag (einschließlich ungeplanter, dringender und neuer Aufträge) sowie 35 Tage Historie ohne Sonntage.
 - **Konsistenz:** Kapazitäten (Gewicht, Paletten), Führerscheinklassen, maximal eine Tour je Fahrer und Fahrzeug, referentielle Integrität (getestet).
 - **Szenarien:** Verspätung, ungeplanter Halt, Signalverlust, Routenabweichung, Fahrzeugausfall. Historie: 55 % planmäßig, 27 % Verspätung 15–40 min, 13 % Verspätung 40–95 min, Rest ungeplanter Halt. Diese Verteilung ist eine Modellannahme zur Erzeugung einer realistischen Termintreue um 95 % **[Quelle erforderlich: Branchenwerte zur Termintreue im Stückgut- und Teilladungsverkehr]**.
 
@@ -172,9 +172,15 @@ Offene Aufträge eines Depots und Tages werden als Capacitated Vehicle Routing P
 
 Straßenentfernung = Luftlinie (Haversine) × Umwegfaktor 1,3. Fahrzeit = Straßenentfernung / typabhängige Durchschnittsgeschwindigkeit (62–72 km/h). Der Umwegfaktor liegt im üblichen Bereich von 1,2 bis 1,4 für Straßennetze **[Quelle erforderlich, z. B. Boscoe et al. 2012 oder vergleichbare Untersuchungen für Deutschland]**. Strecken auf der Karte werden deshalb schematisch als Luftlinien dargestellt und so beschriftet.
 
-### 5.3 Simulationsuhr
+### 5.3 Uhr und Schichtbetrieb der Demo
 
-Die Simulation beginnt beim Prozessstart um 10:30 Uhr des aktuellen Tages, läuft in Echtzeit und beginnt nach 19:30 Uhr von vorn. Start/Pause, Tempo (1×, 5×, 15×, 60×), Zeitsprung und Zurücksetzen sind über die Uhr in der Kopfleiste bedienbar (nur Demo, Rollen Administrator und Disponent).
+- **Echtzeit:** Die Demo läuft in realer Uhrzeit (Europe/Berlin, `RealtimeDemoClock`); Tempo, Pause und Zeitsprung entfallen (`meta.clock.controllable = false`, `POST sim` antwortet mit 409). Erhalten bleibt „Demodaten zurücksetzen“. Zeitstempel der Fahrer-App (Offline-Nachsendung) werden übernommen, weil Gerät und Server dieselbe Zeitbasis haben. Automatisierte Tests mit festem Tag verwenden weiterhin die steuerbare Simulationsuhr (`SimClock`, Start 10:30 Uhr).
+- **Schichtplan:** Abfahrten Köln 00:00, 06:00, 11:30 und 17:30 Uhr, Frankfurt 03:00, 08:30, 14:00 und 20:00 Uhr. Schichtbeginn 30 min vor Abfahrt, Schichtlänge 10 h (Höchstarbeitszeit nach § 3 ArbZG); Schichten dürfen über Mitternacht reichen. Die Tourdauer wird bei der Erzeugung auf 4 bis 8,5 h begrenzt (Anzahl der Zustellungen wird angepasst). Damit liegt jede Tour innerhalb der Schicht, und zu jeder Uhrzeit ist mindestens eine Tour unterwegs, mit der ein Fahrergerät gekoppelt werden kann (geprüft in `tests/test_tms_realtime.py`). Depots sind rund um die Uhr geöffnet (`opening_from = opening_to = "00:00"`).
+- **Sonntag:** Es fahren nur Fahrzeuge bis 7,5 t zulässiger Gesamtmasse (Klassen B und C1), angelehnt an das Sonn- und Feiertagsfahrverbot für Lkw über 7,5 t nach § 30 Abs. 3 StVO (dort 0–22 Uhr; die Demo wendet es vereinfachend ganztägig an). Feiertage werden nicht berücksichtigt.
+- **Sondersituationen** (Fahrzeugausfall, große und kleine Verspätung, Signalverlust) sind über den Tag verteilt.
+- **Offene Aufträge:** Beim Anlegen einer Sandbox werden die ungeplanten Aufträge des Tages auf Lieferfenster ab frühestens 2 h nach der aktuellen Uhrzeit verschoben (`retime_open_orders`), damit sie disponierbar bleiben.
+- **Tageswechsel:** Um Mitternacht wird der Demodatensatz für den neuen Tag erzeugt; bestehende Sandboxen werden verworfen und beim nächsten Zugriff mit derselben Sitzungskennung neu angelegt. Eine vor Mitternacht begonnene Tour ist danach nicht mehr sichtbar. Gekoppelte Geräte bleiben gekoppelt (Übernahme der Kopplung, Abschnitt 7a).
+- **Zeitleiste der Disposition:** 0–24 Uhr; beim Öffnen wird zur aktuellen Uhrzeit gescrollt, Schichten über Mitternacht werden geteilt dargestellt.
 
 ### 5.3a Ausführung und Rückmeldungen
 
@@ -249,6 +255,8 @@ Ab Phase 4 werden Empfehlungen zu ausführbaren Vorschlägen mit Bestätigungsdi
 - **Android-App (`android-app/`):** Capacitor-Hülle, die `<Webapp>/fahrer-app` lädt. Über die Capacitor-Brücke nutzt die Fahrer-App das Plugin *background-geolocation* (Vordergrunddienst, Benachrichtigung „Tour läuft – Standort wird übertragen“); im Browser bleibt es bei `navigator.geolocation` bei geöffneter Seite. Positionen werden höchstens alle 30 s und nur während einer laufenden Tour gesendet.
 - **Offline-Puffer:** Rückmeldungen (Start, Ankunft, Zustellung, Fehlversuch, Tätigkeit, Meldung) und Positionen gehen über eine Warteschlange im Gerätespeicher (`frontend/src/lib/tms/outbox.ts`, FIFO). Vorübergehende Fehler (keine Verbindung, 401, 408, 429, 5xx) werden alle 15 s und bei wiederhergestellter Verbindung erneut gesendet; dauerhafte Ablehnungen erscheinen als „Nicht übernommen“. Jede Meldung trägt den Gerätezeitstempel `at`. Das Backend übernimmt ihn nur im Betrieb (Echtzeituhr), begrenzt auf die letzten 24 h und nicht vor das letzte Ereignis der Tour; Positionen werden gebündelt (`POST driver/tours/{id}/positions`, höchstens 500 Punkte je Anfrage) und zeitlich einsortiert. Ein Service Worker (`public/sw.js`) hält die Seite `/fahrer-app` und ihre statischen Dateien vor; Schnittstellenantworten werden nicht vom Service Worker, sondern als zuletzt geladene Touren im Gerätespeicher gehalten.
 - **Gerätestatus:** Jede Anfrage einer Fahrersitzung an `driver/*` gilt als Lebenszeichen (App fragt alle 20 s ab), jede Positionsmeldung zusätzlich als GPS-Zeitpunkt; die Geräteart sendet der Client im Header `X-TMS-Client` (`android-app` bzw. `browser`). `DeviceRegistry` (`backend/app/tms/devices.py`) hält diese Angaben je Arbeitsbereich nur im Arbeitsspeicher und in realer Uhrzeit. Zustände: *verbunden* (≤ 90 s), *zuletzt aktiv* (≤ 15 min), *getrennt*; GPS gilt bis 3 min als aktuell. Die Fahrerliste (`GET drivers`, `GET overview`) enthält je Fahrer `device`. Der Kopplungsdialog fragt `GET auth/pair/{code}` alle 3 s ab und bestätigt die Einlösung („Gerät gekoppelt“); der Status ist nur für denselben Arbeitsbereich bzw. dieselbe Sandbox abrufbar. Nach einem Serverneustart ist der Status leer, bis sich das Gerät wieder meldet.
+- **Gerätebindung:** Je Gerät ist höchstens ein Fahrer gekoppelt und je Fahrer höchstens ein Gerät. Die Fahrer-App erzeugt einmalig eine zufällige Gerätekennung (lokaler Speicher, kein Hardwaremerkmal) und sendet sie im Header `X-TMS-Device`. Beim Einlösen eines Codes speichert das Backend die Kopplung am Fahrer (`Driver.device`: Kennung, Gerätekennung, Geräteart, Zeitpunkt) und schreibt ihre Kennung in das Sitzungstoken. Eine neue Kopplung beendet die bisherige Kopplung desselben Geräts mit einem anderen Fahrer (Grund *moved*) und die bisherige Kopplung des Fahrers mit einem anderen Gerät (Grund *replaced*). Die Disposition kann ein Gerät entkoppeln (`POST drivers/{id}/device/unpair`, Recht `dispatch`, protokolliert; Grund *unpaired*). Jede Anfrage einer gekoppelten Fahrersitzung wird gegen die gespeicherte Kopplung geprüft; ist sie beendet, antwortet das Backend mit 401, Begründung und Header `X-TMS-Reason: device-unpaired`. Die Fahrer-App meldet sich dann ab, zeigt die Begründung und bietet die erneute Kopplung an (keine stille Demo-Anmeldung). Kennt eine neu angelegte Demo-Sandbox (Neustart, Tageswechsel) die Kopplung nicht, wird sie aus dem Token übernommen. Fahrersitzungen aus „Demo als Fahrer“ oder der Anmeldung mit Benutzerkonto sind nicht an ein Gerät gebunden.
+- **GPS-Diagnose:** Bei eingeschalteter Standortübertragung zeigt die Fahrer-App aufklappbar Berechtigung, sichere Verbindung (HTTPS), letzten Standort mit Genauigkeit, letzte erfolgreiche Übertragung, ausstehende Positionen sowie zuletzt aufgetretene GPS-Fehler und vom Server abgelehnte Meldungen (z. B. „Positionsmeldungen erst nach Tourstart“).
 - **Navigation:** Übergabe an die Navigations-App des Geräts über Google-Maps-URLs (`dir_action=navigate`, Restroute mit höchstens 9 Zwischenzielen) bzw. `geo:`-URI unter Android. Es entstehen keine API-Kosten.
 - **Verteilung der APK:** GitHub-Release `fahrer-app` (Vorabversion), Datei `tms-fahrer.apk` mit SHA-256-Prüfsumme; `versionCode` entspricht der Laufnummer des Workflows. `GET app/info` (öffentlich) liefert die Download-Adresse für die Installationsseite `/fahrer-app/installieren`.
 
@@ -276,14 +284,14 @@ Alle Endpunkte liegen unter `/api/tms` und verlangen – außer `auth/config`, `
 | Bereich | Endpunkte (Auszug) | Recht |
 |---|---|---|
 | Anmeldung | `POST auth/demo`, `POST auth/login`, `POST auth/pair/redeem`, `GET auth/me`, `POST auth/password` | – |
-| Gerätekopplung | `POST auth/pair`, `GET auth/pair/{code}` (Stand: offen, eingelöst, abgelaufen) | `dispatch` |
+| Gerätekopplung | `POST auth/pair`, `GET auth/pair/{code}` (Stand: offen, eingelöst, abgelaufen), `POST drivers/{id}/device/unpair` | `dispatch` |
 | Lesen | `GET overview`, `tours`, `tours/{id}`, `dispatch`, `orders`, `drivers`, `vehicles`, `customers`, `depots`, `incidents`, `proposals` | `read` |
 | Finanzen, Analytics | `GET finance`, `GET analytics?period=week\|month\|custom` | `finance` |
 | Aufträge | `POST/PUT orders`, `POST orders/{id}/status`, `POST orders/import`, `GET/POST orders/{id}/notification` | `orders` |
 | Disposition | `POST tours/preview`, `POST tours`, `PATCH tours/{id}`, `POST tours/{id}/orders\|release\|unrelease\|cancel\|resume\|reoptimize\|replacement`, `POST dispatch/auto-plan`, `POST proposals/{id}/accept\|reject` | `dispatch` |
 | Stammdaten | `POST/PUT/DELETE customers`, `depots`, `vehicles`, `drivers`; Wartung, Abwesenheiten | `masterdata` bzw. `customers` |
 | Control Tower | `POST incidents/{id}` (Status, Zuständigkeit, Notiz) | `incidents` |
-| Simulation (nur Demo) | `POST sim`, `POST demo/reset`, `POST sim/tours/{id}/scenario` | `simulation` |
+| Simulation (nur Demo) | `POST sim` (Uhrsteuerung nur mit Simulationsuhr; `reset` immer), `POST demo/reset`, `POST sim/tours/{id}/scenario` | `simulation` |
 | Fahrer-App | `GET driver/tours`, `POST driver/tours/{id}/start\|position\|positions\|activity\|incident`, `POST driver/tours/{id}/stops/{stop}/arrive\|complete\|fail`, `GET/POST driver/duty` | `driver_app` |
 | App-Verteilung | `GET app/info` (öffentlich) | – |
 | Verwaltung | `GET/PUT settings`, `GET/POST/PATCH users`, `GET audit` | `settings`, `users`, `audit` |
@@ -313,6 +321,7 @@ Rechte je Rolle: Administrator alle; Disponent alle außer Einstellungen, Benutz
 4. Die Datenhaltung ist auf einen Prozess ausgelegt (Cloud Run mit höchstens einer Instanz). Für mehrere Instanzen ist eine transaktionale Datenbank erforderlich.
 5. Das Kostenmodell kennt keine Gemeinkosten, keine Zuschläge und keine Wartezeitvergütung.
 6. Nicht umgesetzt: API-Kostenmanagement (bewusst ausgenommen), Versand von Benachrichtigungen, PDF-Berichte, CO₂-Bilanzierung, englische Oberfläche, Anmeldung über einen Identitätsanbieter (OIDC).
+9. Demo: Feiertage werden im Schichtplan nicht berücksichtigt; um Mitternacht wird der Datensatz neu erzeugt (Abschnitt 5.3). Die Gerätekennung ist an den lokalen Speicher gebunden; nach dem Löschen der App-Daten gilt das Handy als neues Gerät. Die Gerätebindung verhindert keine Anmeldung mit Benutzerkonto auf mehreren Geräten.
 7. Adresssuche über Nominatim unterliegt dessen Nutzungsrichtlinie (höchstens 1 Anfrage je Sekunde, keine Massenabfragen); für größere Auftragsimporte sind Koordinaten mitzuliefern.
 
 ---

@@ -11,7 +11,7 @@ import {
   useState,
 } from "react";
 
-import { api, setApiToken, setUnauthorizedHandler } from "./api";
+import { ApiError, api, setApiToken, setUnauthorizedHandler } from "./api";
 
 export type Role = "admin" | "dispatcher" | "controlling" | "driver" | "viewer";
 export type Permission =
@@ -58,6 +58,8 @@ interface SessionApi {
   loginLive: (email: string, password: string) => Promise<Principal>;
   /** Abmelden; Ziel standardmäßig die Anmeldeseite. */
   logout: (to?: string) => void;
+  /** Hinweis nach beendeter Gerätekopplung (z. B. durch die Disposition entkoppelt) */
+  notice: string | null;
   retry: () => void;
 }
 
@@ -83,6 +85,17 @@ function write(key: string, value: unknown) {
   }
 }
 
+/** Endet mit diesem Fehler die Kopplung des Geräts (statt einer erneuten Demo-Anmeldung)? */
+function endsPairing(stored: Stored, err: unknown): boolean {
+  if (err instanceof ApiError && err.reason === "device-unpaired") return true;
+  return stored.via === "pair" && err instanceof ApiError && err.status === 401;
+}
+
+function pairingEnded(err: unknown): string {
+  if (err instanceof ApiError && err.reason === "device-unpaired") return err.message;
+  return "Die Kopplung ist abgelaufen. Bitte das Gerät neu mit der Disposition koppeln.";
+}
+
 /** Öffentliche Seiten ohne automatische Demo-Anmeldung. */
 const PUBLIC = ["/anmelden", "/fahrer-app"];
 
@@ -95,6 +108,7 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
   const [ready, setReady] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
+  const [notice, setNotice] = useState<string | null>(null);
   const pathname = usePathname();
   const router = useRouter();
   const started = useRef(false);
@@ -136,6 +150,7 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
       const res = await api<Stored>("POST", "auth/pair/redeem", { code });
       apply({ ...res, via: "pair" });
       setError(null);
+      setNotice(null);
       return res.principal;
     },
     [apply],
@@ -162,8 +177,15 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
           await api("GET", "auth/me");
           if (!cancelled) setSession(stored);
           return;
-        } catch {
+        } catch (e) {
           setApiToken(null);
+          if (endsPairing(stored, e)) {
+            // gekoppeltes Gerät: nicht still als Demo-Fahrer weitermachen, sondern neu koppeln
+            write(KEY, null);
+            write(SID_KEY, null);
+            if (!cancelled) setNotice(pairingEnded(e));
+            return;
+          }
           if (stored.principal.workspace === "demo") {
             await loginDemo(stored.principal.role, stored.principal.driver_id ?? undefined);
             return;
@@ -192,9 +214,14 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
 
   // Abgelaufene Sitzung: Demo neu eröffnen, Betrieb zur Anmeldung
   useEffect(() => {
-    setUnauthorizedHandler(() => {
+    setUnauthorizedHandler((err) => {
       const current = read<Stored>(KEY);
-      if (current?.principal.workspace === "demo") {
+      if (current && endsPairing(current, err)) {
+        apply(null);
+        write(SID_KEY, null);
+        setNotice(pairingEnded(err));
+        router.push("/fahrer-app");
+      } else if (current?.principal.workspace === "demo") {
         void loginDemo(current.principal.role, current.principal.driver_id ?? undefined);
       } else {
         apply(null);
@@ -215,9 +242,10 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
       loginLive,
       redeemCode,
       logout,
+      notice,
       retry: () => setAttempt((a) => a + 1),
     }),
-    [session, ready, error, loginDemo, loginLive, redeemCode, logout],
+    [session, ready, error, loginDemo, loginLive, redeemCode, logout, notice],
   );
 
   return <SessionContext.Provider value={value}>{children}</SessionContext.Provider>;

@@ -1,6 +1,6 @@
 "use client";
 
-import { CalendarOff, Pencil, Plus, Smartphone, Trash2, Users } from "lucide-react";
+import { CalendarOff, Pencil, Plus, Smartphone, Trash2, Unlink, Users } from "lucide-react";
 import { useSearchParams } from "next/navigation";
 import { useState } from "react";
 
@@ -349,6 +349,7 @@ export function DriversModule() {
   );
   const [absence, setAbsence] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [confirmUnpair, setConfirmUnpair] = useState(false);
   const { busy, run } = useAction();
   const list = drivers.data?.drivers ?? [];
   const meta = drivers.data?.meta;
@@ -457,7 +458,7 @@ export function DriversModule() {
                 {
                   key: "geraet",
                   label: "Gerät",
-                  render: (d) => <DeviceBadge device={d.device} />,
+                  render: (d) => <DeviceBadge device={d.device} binding={d.device_binding} />,
                 },
                 {
                   key: "tour",
@@ -554,7 +555,18 @@ export function DriversModule() {
               <h3 className="text-xs font-semibold tracking-wide text-fg-subtle uppercase">
                 Fahrergerät
               </h3>
-              <DeviceDetails device={current.device} />
+              <DeviceDetails device={current.device} binding={current.device_binding} />
+              {can("dispatch") && current.device_binding && (
+                <Button
+                  size="sm"
+                  variant="danger"
+                  icon={Unlink}
+                  className="self-start"
+                  onClick={() => setConfirmUnpair(true)}
+                >
+                  Gerät entkoppeln
+                </Button>
+              )}
             </section>
             {can("dispatch") && current.active && (
               <Button
@@ -678,6 +690,25 @@ export function DriversModule() {
           }}
         />
       )}
+      <ConfirmDialog
+        open={confirmUnpair && current !== null}
+        title={`Gerät von ${current?.name ?? ""} entkoppeln?`}
+        message="Die Fahrer-App auf diesem Gerät wird bei ihrer nächsten Anfrage abgemeldet und muss neu gekoppelt werden. Noch nicht übertragene Rückmeldungen des Geräts gehen dabei verloren."
+        confirmLabel="Entkoppeln"
+        danger
+        busy={busy === "unpair"}
+        onClose={() => setConfirmUnpair(false)}
+        onConfirm={async () => {
+          if (!current) return;
+          const r = await run(
+            "unpair",
+            () => api("POST", `drivers/${current.id}/device/unpair`, {}),
+            "Gerät entkoppelt",
+          );
+          setConfirmUnpair(false);
+          if (r) reload();
+        }}
+      />
       <ConfirmDialog
         open={confirmDelete && current !== null}
         title={`${current?.name ?? ""} löschen?`}

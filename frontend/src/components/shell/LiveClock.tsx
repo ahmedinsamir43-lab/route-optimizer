@@ -35,11 +35,15 @@ export function LiveClock({
   syncedAt,
   speed,
   simulated,
+  label,
 }: {
   simNowIso?: string;
   syncedAt: number | null;
   speed?: number;
+  /** true: steuerbare Simulationszeit; false: Ortszeit (Betrieb und Echtzeit-Demo) */
   simulated: boolean;
+  /** Zusatz unter dem Datum, z. B. „Simulation“ oder „Echtzeit (Demo)“ */
+  label?: string;
 }) {
   const now = useSimNow(simNowIso, syncedAt, speed);
   const real = useSyncExternalStore(subscribe, getSecond, () => 0);
@@ -48,9 +52,7 @@ export function LiveClock({
     <div
       className="hidden min-w-0 flex-col items-end leading-tight md:flex"
       title={
-        simulated
-          ? "Simulationszeit des Demobetriebs (läuft in Echtzeit ab 10:30 Uhr des Demotags)"
-          : "Ortszeit (Europe/Berlin)"
+        simulated ? "Simulationszeit des Demobetriebs (steuerbar)" : "Ortszeit (Europe/Berlin)"
       }
     >
       <span
@@ -61,7 +63,7 @@ export function LiveClock({
       </span>
       <span className="text-[11px] text-fg-subtle" suppressHydrationWarning>
         {shown ? dateFmt.format(shown) : " "}
-        {simulated && " · Simulation"}
+        {label && ` · ${label}`}
       </span>
     </div>
   );

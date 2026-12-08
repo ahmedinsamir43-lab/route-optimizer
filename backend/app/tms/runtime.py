@@ -32,7 +32,7 @@ from pydantic import BaseModel
 from ..timeplan import LOCAL_TZ
 from .config import TmsConfig, apply_settings, config_to_dict, load_config
 from .dataset import Dataset
-from .demo import SIM_DAY_START, build_demo_dataset, local_dt
+from .demo import SIM_DAY_START, build_demo_dataset, local_dt, retime_open_orders
 from .devices import DeviceRegistry
 from .domain import (
     AuditEntry,
@@ -60,6 +60,8 @@ class SimClock:
     """Simulationsuhr: läuft mit wählbarem Tempo ab 10:30 Uhr des Demotags."""
 
     controllable = True
+    # True: Zeit ist simuliert (Gerätezeitstempel werden ignoriert)
+    simulated_time = True
 
     def __init__(self, day: date, speed: float = 1.0) -> None:
         self.day = day
@@ -112,6 +114,32 @@ class SimClock:
     def set_time(self, moment: datetime) -> None:
         self._anchor_real = datetime.now(LOCAL_TZ)
         self._anchor_sim = moment
+
+
+class RealtimeDemoClock(SimClock):
+    """Demo in Echtzeit: reale Ortszeit, nicht steuerbar. Die Daten bleiben simuliert
+    (Touren ohne Fahrergerät bewegen sich nach Plan und Szenario)."""
+
+    controllable = False
+    simulated_time = False
+
+    def now(self) -> datetime:
+        return datetime.now(LOCAL_TZ)
+
+    def pause(self) -> None:  # Echtzeit: keine Steuerung
+        return None
+
+    def start(self) -> None:
+        return None
+
+    def set_speed(self, speed: float) -> None:
+        return None
+
+    def reset(self) -> None:
+        return None
+
+    def set_time(self, moment: datetime) -> None:
+        return None
 
 
 class RealClock:
@@ -403,12 +431,14 @@ class DemoManager:
             if sid and sid in self._sandboxes:
                 return sid, self._sandboxes[sid], False
             new_sid = sid if sid and len(sid) >= 16 else secrets.token_urlsafe(18)
-            ws = Workspace(
-                key=f"demo:{new_sid}",
-                dataset=self._copy(base),
-                config=self.config,
-                clock=SimClock(base.day),
-            )
+            dataset = self._copy(base)
+            clock: SimClock
+            if self._fixed_day is not None:
+                clock = SimClock(base.day)  # fester Tag (Tests): steuerbare Simulationsuhr
+            else:
+                clock = RealtimeDemoClock(base.day)
+                retime_open_orders(dataset, clock.now())
+            ws = Workspace(key=f"demo:{new_sid}", dataset=dataset, config=self.config, clock=clock)
             self._sandboxes[new_sid] = ws
             return new_sid, ws, True
 

@@ -179,10 +179,17 @@ export interface DeviceInfo {
   gps_active: boolean;
 }
 
+/** Bestehende Kopplung eines Fahrergeräts (gespeichert; je Gerät höchstens ein Fahrer). */
+export interface DeviceBindingInfo {
+  paired_at: string;
+  client: DeviceInfo["client"];
+}
+
 export interface DriverRow {
   id: string;
   name: string;
   device?: DeviceInfo | null;
+  device_binding?: DeviceBindingInfo | null;
   depot_id: string;
   status: string;
   absence_reason: string | null;

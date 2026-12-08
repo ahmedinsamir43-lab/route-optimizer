@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import os
+import re
 import secrets
 import threading
 import time
@@ -123,12 +124,41 @@ def _principal(authorization: Annotated[str | None, Header()] = None) -> Princip
     return principal
 
 
+_DEVICE_ID = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+
+
+def _device_id(header: str | None) -> str | None:
+    """Gerätekennung der Fahrer-App (zufällig, lokal gespeichert); ungültige Werte verwerfen."""
+    value = (header or "").strip()
+    return value if _DEVICE_ID.match(value) else None
+
+
+def _check_device(p: Principal, ws: Workspace, device_header: str | None) -> None:
+    """Gekoppeltes Fahrergerät: gilt die Kopplung aus dem Token noch?"""
+    if p.role != Role.DRIVER or not p.device or not p.driver_id:
+        return
+    driver = ws.dataset.drivers.get(p.driver_id)
+    problem = ops.device_problem(driver, p.device)
+    if problem is not None:
+        raise HTTPException(
+            status_code=401,
+            detail=f"{problem} Bitte das Gerät neu koppeln.",
+            headers={"X-TMS-Reason": "device-unpaired"},
+        )
+    if driver is not None and driver.device is None:
+        actor = Actor(user=p.name, role=p.role.value)
+        with ws.change(actor, "device_adopt", "driver", driver.id, audit=False) as s:
+            ops.adopt_device(s, driver.id, p.device, _device_id(device_header))
+
+
 def _ctx(
     principal: Annotated[Principal, Depends(_principal)],
     runtime: Annotated[Runtime, Depends(get_runtime)],
+    x_tms_device: Annotated[str | None, Header()] = None,
 ) -> Ctx:
     if principal.workspace == "demo":
         _, ws, _ = runtime.demo.sandbox(principal.sid)
+        _check_device(principal, ws, x_tms_device)
         return Ctx(principal, ws, runtime)
     ws = runtime.live.workspace()
     user = ws.dataset.users.get(principal.user_id or "")
@@ -136,6 +166,7 @@ def _ctx(
         raise HTTPException(status_code=401, detail="Benutzerkonto ist nicht (mehr) aktiv")
     if user.role != principal.role:
         raise HTTPException(status_code=401, detail="Rolle wurde geändert – bitte neu anmelden")
+    _check_device(principal, ws, x_tms_device)
     return Ctx(principal, ws, runtime)
 
 
@@ -439,9 +470,12 @@ def pair_redeem(
     request: Request,
     runtime: Annotated[Runtime, Depends(get_runtime)],
     x_tms_client: Annotated[str | None, Header()] = None,
+    x_tms_device: Annotated[str | None, Header()] = None,
 ) -> dict[str, object]:
     login_limiter.check(client_ip(request), per_minute=8, per_day=0)
     client = client_kind(x_tms_client)
+    device_id = _device_id(x_tms_device)
+    actor = Actor(user="Gerätekopplung", role="driver")
     now = time.time()
     with _pair_lock:
         _purge_pairings(now)
@@ -453,7 +487,9 @@ def pair_redeem(
         driver = ws.dataset.drivers.get(pairing.driver_id)
         if driver is None:
             raise HTTPException(status_code=409, detail="Fahrer nicht mehr vorhanden")
-        ws.devices.seen(driver.id, client, paired=True)
+        with ws.change(actor, "device_pair", "driver", driver.id) as s:
+            binding, moved = ops.bind_device(s, driver.id, device_id, client)
+        _devices_paired(ws, driver.id, client, moved)
         _mark_redeemed(body.code, pairing, client)
         p = Principal(
             workspace="demo",
@@ -461,18 +497,23 @@ def pair_redeem(
             name=f"{driver.name} (Demo)",
             driver_id=driver.id,
             sid=sid,
+            device=binding.id,
         )
         return _session(p)
     ws = runtime.live.workspace()
-    actor = Actor(user="Gerätekopplung", role="driver")
+    binding_id: str | None = None
+    moved: list[str] = []
     with ws.change(actor, "device_login", "user", pairing.user_id) as s:
         user = s.dataset.users.get(pairing.user_id or "")
         if user is None or not user.active or user.role != Role.DRIVER:
             raise TmsError("Fahrerkonto ist nicht (mehr) aktiv", 409)
         user.last_login = datetime.now(LOCAL_TZ)
         s.mark("users", user)
+        if user.driver_id and user.driver_id in s.dataset.drivers:
+            binding, moved = ops.bind_device(s, user.driver_id, device_id, client)
+            binding_id = binding.id
     if user.driver_id:
-        ws.devices.seen(user.driver_id, client, paired=True)
+        _devices_paired(ws, user.driver_id, client, moved)
     _mark_redeemed(body.code, pairing, client)
     p = Principal(
         workspace="live",
@@ -480,8 +521,25 @@ def pair_redeem(
         name=user.name,
         user_id=user.id,
         driver_id=user.driver_id,
+        device=binding_id,
     )
     return _session(p)
+
+
+def _devices_paired(ws: Workspace, driver_id: str, client: str, moved: list[str]) -> None:
+    """Gerätestatus nach der Kopplung; Fahrer, von denen das Gerät abgezogen wurde, leeren."""
+    for other in moved:
+        ws.devices.forget(other)
+    ws.devices.seen(driver_id, client, paired=True)
+
+
+@router.post("/drivers/{driver_id}/device/unpair")
+def driver_device_unpair(driver_id: str, ctx: Dispatch) -> dict[str, object]:
+    """Fahrergerät entkoppeln: die Sitzung des Geräts endet bei seiner nächsten Anfrage."""
+    with ctx.ws.change(ctx.actor, "device_unpair", "driver", driver_id) as s:
+        ops.unpair_device(s, driver_id)
+    ctx.ws.devices.forget(driver_id)
+    return {"driver_id": driver_id, "unpaired": True}
 
 
 # =========================================================================== Lesen

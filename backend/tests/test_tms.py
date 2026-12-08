@@ -40,8 +40,8 @@ def test_dataset_size(dataset) -> None:  # noqa: ANN001
     assert len(dataset.depots) == 2
     assert len(dataset.vehicles) == 12
     assert len(dataset.drivers) == 10
-    assert len(dataset.orders) == 39
-    assert len(dataset.tours) == 7
+    assert len(dataset.tours) == 8  # Schichtbetrieb: vier Abfahrten je Depot
+    assert len(dataset.orders) == sum(len(t.stops) - 2 for t in dataset.tours.values()) + 12
     assert dataset.source == "demo"
     assert len(dataset.history_tours) > 100
 

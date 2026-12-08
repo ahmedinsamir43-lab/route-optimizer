@@ -278,8 +278,8 @@ def test_tour_lifecycle(client: TestClient) -> None:
     assert orders
     body = {
         "depot_id": "D-KOE",
-        "vehicle_id": "V-003",
-        "driver_id": "F-003",
+        "vehicle_id": "V-005",  # Sattelzug: ausreichend Nutzlast für alle freien Aufträge
+        "driver_id": "F-005",
         "start": datetime.combine(tomorrow, datetime.min.time(), LOCAL_TZ)
         .replace(hour=6)
         .isoformat(),

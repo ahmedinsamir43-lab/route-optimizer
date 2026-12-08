@@ -24,7 +24,7 @@ from .commands import (
     is_started,
     replan_started,
 )
-from .demo import local_dt
+from .demo import local_dt, time_window
 from .domain import (
     ACTIVE_TOUR_STATUSES,
     Depot,
@@ -341,8 +341,7 @@ def propose_auto_plan(
     ]
     if not candidates:
         raise TmsError("Keine offenen Aufträge für diesen Tag und dieses Depot", 422)
-    opening = local_dt(day_value, depot.opening_from)
-    closing = local_dt(day_value, depot.opening_to)
+    opening, closing = time_window(day_value, depot.opening_from, depot.opening_to)
     earliest_global = max(opening, now + timedelta(minutes=30))
     if earliest_global >= closing:
         raise TmsError("Depot ist für diesen Tag bereits geschlossen", 422)
@@ -387,9 +386,9 @@ def propose_auto_plan(
                     and t.service_date == day_value
                 ):
                     busy_until = max(busy_until, t.planned_end + timedelta(minutes=15))
-            shift_end = local_dt(day_value, d.shift_end)
+            shift_start, shift_end = time_window(day_value, d.shift_start, d.shift_end)
             latest = min(closing, shift_end) - timedelta(hours=1)
-            earliest = max(busy_until, local_dt(day_value, d.shift_start))
+            earliest = max(busy_until, shift_start)
             if earliest >= latest:
                 continue
             resources.append(Resource(v, d, earliest, latest))

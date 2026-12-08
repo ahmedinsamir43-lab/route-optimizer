@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 import main
 from app.google_routes import RoutesClient
 from app.security import auth_limiter, autocomplete_limiter, limiter
+from app.tms import api as tms_api
 from app.usage import reset_memory_store
 from tests.test_api import make_handler
 
@@ -41,6 +42,8 @@ def _reset_security(monkeypatch: pytest.MonkeyPatch) -> None:
     limiter.reset()
     auth_limiter.reset()
     autocomplete_limiter.reset()
+    tms_api.login_limiter.reset()
+    tms_api.geocode_limiter.reset()
     reset_memory_store()
 
 

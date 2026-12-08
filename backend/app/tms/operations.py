@@ -15,6 +15,9 @@ from .demo import local_dt
 from .domain import (
     ACTIVE_TOUR_STATUSES,
     RELEASED_STATUSES,
+    DeviceBinding,
+    DeviceRevocation,
+    Driver,
     DutyEntry,
     Incident,
     IncidentNote,
@@ -245,9 +248,9 @@ def event_time(s: Snapshot, at: datetime | None, tour: Tour | None = None) -> da
 
     Im Betrieb gilt der Zeitstempel des Geräts (Offline-Puffer: Meldungen werden nach einem
     Funkloch nachgesendet), begrenzt auf [jetzt - 24 h, jetzt] und nicht vor dem letzten
-    Ereignis der Tour. In der Demo läuft die Simulationsuhr; dort gilt immer deren Zeit.
+    Ereignis der Tour. Mit steuerbarer Simulationsuhr gilt immer deren Zeit.
     """
-    if at is None or isinstance(s.clock, SimClock):
+    if at is None or getattr(s.clock, "simulated_time", False):
         t = s.now
     else:
         if at.tzinfo is None:
@@ -653,6 +656,8 @@ def driver_view(s: Snapshot, tour: Tour, live: TourLive) -> dict[str, object]:
 
 
 def sim_control(clock: SimClock, action: str, speed: float | None, hhmm: str | None) -> None:
+    if not clock.controllable:
+        raise TmsError("Die Demo läuft in Echtzeit; die Uhr ist nicht steuerbar", 409)
     if action == "start":
         clock.start()
     elif action == "pause":
@@ -860,6 +865,83 @@ def user_view(u: User) -> dict[str, object]:
 
 def recent(at: datetime, minutes: float, now: datetime) -> bool:
     return now - at <= timedelta(minutes=minutes)
+
+
+# --------------------------------------------------------------------------- Gerätebindung
+#
+# Ein Fahrergerät ist höchstens mit einem Fahrer gekoppelt und ein Fahrer höchstens mit
+# einem Gerät. Die Kopplung (``Driver.device``) steht mit ihrer Kennung im Sitzungstoken;
+# jede Anfrage eines Fahrergeräts wird dagegen geprüft. Beendete Kopplungen werden mit
+# Grund vermerkt, damit das betroffene Gerät eine verständliche Meldung erhält.
+
+MAX_REVOCATIONS = 20
+REVOCATION_TEXT = {
+    "unpaired": "Die Disposition hat dieses Gerät vom Fahrer entkoppelt.",
+    "replaced": "Der Fahrer wurde inzwischen mit einem anderen Gerät gekoppelt.",
+    "moved": "Dieses Gerät wurde inzwischen mit einem anderen Fahrer gekoppelt.",
+}
+
+
+def _revoke(s: Snapshot, driver: Driver, reason: str) -> None:
+    if driver.device is None:
+        return
+    driver.revoked_devices.append(DeviceRevocation(id=driver.device.id, reason=reason, at=s.now))
+    del driver.revoked_devices[:-MAX_REVOCATIONS]
+    driver.device = None
+    s.mark("drivers", driver)
+
+
+def bind_device(
+    s: Snapshot, driver_id: str, device_id: str | None, client: str
+) -> tuple[DeviceBinding, list[str]]:
+    """Gerät an den Fahrer koppeln; bisherige Kopplungen von Fahrer und Gerät enden.
+
+    Liefert die neue Kopplung und die Fahrer, von denen das Gerät abgezogen wurde.
+    """
+    ds = s.dataset
+    driver = _get(ds.drivers, driver_id, "Fahrer")
+    moved: list[str] = []
+    if device_id:
+        for other in ds.drivers.values():
+            if other.id != driver_id and other.device and other.device.device_id == device_id:
+                _revoke(s, other, "moved")
+                moved.append(other.id)
+    _revoke(s, driver, "replaced")
+    driver.device = DeviceBinding(
+        id=secrets.token_urlsafe(12), device_id=device_id, client=client, paired_at=s.now
+    )
+    s.mark("drivers", driver)
+    return driver.device, moved
+
+
+def unpair_device(s: Snapshot, driver_id: str) -> None:
+    driver = _get(s.dataset.drivers, driver_id, "Fahrer")
+    if driver.device is None:
+        raise TmsError("Mit diesem Fahrer ist kein Gerät gekoppelt", 409)
+    _revoke(s, driver, "unpaired")
+
+
+def device_problem(driver: Driver | None, binding_id: str) -> str | None:
+    """Grund, warum die Kopplung ``binding_id`` nicht (mehr) gilt; ``None`` = gültig."""
+    if driver is None:
+        return "Fahrer nicht mehr vorhanden."
+    if driver.device is not None and driver.device.id == binding_id:
+        return None
+    revoked = next((r for r in driver.revoked_devices if r.id == binding_id), None)
+    if revoked is not None:
+        return REVOCATION_TEXT.get(revoked.reason, REVOCATION_TEXT["unpaired"])
+    if driver.device is not None:
+        return REVOCATION_TEXT["replaced"]
+    return None  # unbekannt, aber keine andere Kopplung (z. B. neu angelegte Demo-Sandbox)
+
+
+def adopt_device(s: Snapshot, driver_id: str, binding_id: str, device_id: str | None) -> None:
+    """Kopplung aus dem Token übernehmen, wenn der Arbeitsbereich sie nicht kennt
+    (Demo-Sandbox nach Neustart oder Tageswechsel neu aufgebaut)."""
+    driver = _get(s.dataset.drivers, driver_id, "Fahrer")
+    if driver.device is None:
+        driver.device = DeviceBinding(id=binding_id, device_id=device_id, paired_at=s.now)
+        s.mark("drivers", driver)
 
 
 def device_user_for_driver(s: Snapshot, driver_id: str) -> User:

@@ -235,6 +235,11 @@ def driver_rows(
                 "id": d.id,
                 "name": d.name,
                 "device": devices.view(d.id) if devices is not None else None,
+                "device_binding": (
+                    {"paired_at": d.device.paired_at.isoformat(), "client": d.device.client}
+                    if d.device is not None
+                    else None
+                ),
                 "phone": d.phone,
                 "email": d.email,
                 "depot_id": d.depot_id,

@@ -6,13 +6,13 @@ import type { Finance, FinancePeriod, Overview, TourDetail } from "./types";
  * Das Sitzungstoken wird zentral gesetzt (SessionProvider) und als Bearer-Token gesendet.
  */
 let token: string | null = null;
-let onUnauthorized: (() => void) | null = null;
+let onUnauthorized: ((error: ApiError) => void) | null = null;
 
 export function setApiToken(value: string | null) {
   token = value;
 }
 
-export function setUnauthorizedHandler(handler: (() => void) | null) {
+export function setUnauthorizedHandler(handler: ((error: ApiError) => void) | null) {
   onUnauthorized = handler;
 }
 
@@ -20,9 +20,39 @@ export class ApiError extends Error {
   constructor(
     message: string,
     readonly status: number,
+    /** Grund laut Backend (z. B. „device-unpaired“: Gerät wurde entkoppelt) */
+    readonly reason: string | null = null,
   ) {
     super(message);
   }
+}
+
+const DEVICE_KEY = "tms:device-id";
+let device: string | null = null;
+
+/**
+ * Zufällige Kennung dieses Geräts (lokal gespeichert, kein Hardwaremerkmal). Das Backend
+ * koppelt damit je Gerät höchstens einen Fahrer.
+ */
+export function deviceId(): string {
+  if (device) return device;
+  try {
+    device = localStorage.getItem(DEVICE_KEY);
+  } catch {
+    /* Speicher nicht verfügbar */
+  }
+  if (!device || !/^[A-Za-z0-9_-]{8,64}$/.test(device)) {
+    device =
+      typeof crypto !== "undefined" && "randomUUID" in crypto
+        ? crypto.randomUUID()
+        : `d-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+    try {
+      localStorage.setItem(DEVICE_KEY, device);
+    } catch {
+      /* Kennung gilt dann nur bis zum Neuladen */
+    }
+  }
+  return device;
 }
 
 function describe(detail: unknown, status: number): string {
@@ -48,6 +78,7 @@ export async function api<T>(
     Accept: "application/json",
     // Geräteart für den Verbindungsstatus in der Disposition
     "X-TMS-Client": isNativeApp() ? "android-app" : "browser",
+    "X-TMS-Device": deviceId(),
   };
   if (token) headers.Authorization = `Bearer ${token}`;
   if (body !== undefined) headers["Content-Type"] = "application/json";
@@ -70,8 +101,9 @@ export async function api<T>(
     } catch {
       /* keine JSON-Antwort */
     }
-    if (response.status === 401 && token) onUnauthorized?.();
-    throw new ApiError(message, response.status);
+    const error = new ApiError(message, response.status, response.headers.get("x-tms-reason"));
+    if (response.status === 401 && token) onUnauthorized?.(error);
+    throw error;
   }
   return (await response.json()) as T;
 }

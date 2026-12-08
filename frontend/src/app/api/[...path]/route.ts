@@ -33,6 +33,8 @@ async function proxy(request: NextRequest, method: Method): Promise<Response> {
   if (authorization && tms) headers.set("Authorization", authorization);
   const client = request.headers.get("x-tms-client");
   if (client === "android-app" || client === "browser") headers.set("X-TMS-Client", client);
+  const device = request.headers.get("x-tms-device");
+  if (device && /^[A-Za-z0-9_-]{8,64}$/.test(device)) headers.set("X-TMS-Device", device);
   const forwarded = request.headers.get("x-forwarded-for");
   if (forwarded) headers.set("X-Forwarded-For", forwarded);
 
@@ -51,6 +53,8 @@ async function proxy(request: NextRequest, method: Method): Promise<Response> {
     });
     const retryAfter = response.headers.get("retry-after");
     if (retryAfter) out.set("Retry-After", retryAfter);
+    const reason = response.headers.get("x-tms-reason");
+    if (reason) out.set("X-TMS-Reason", reason);
     return new Response(await response.text(), { status: response.status, headers: out });
   } catch {
     return Response.json(

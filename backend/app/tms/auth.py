@@ -65,6 +65,7 @@ class Principal:
     user_id: str | None = None
     driver_id: str | None = None
     sid: str | None = None  # Demo-Sandbox
+    device: str | None = None  # Kopplung des Fahrergeräts (nur über Kopplungscode)
 
     def can(self, permission: str) -> bool:
         return self.role in PERMISSIONS[permission]
@@ -90,6 +91,7 @@ def issue_token(p: Principal, ttl_s: int = TOKEN_TTL_S) -> str:
         "uid": p.user_id,
         "drv": p.driver_id,
         "sid": p.sid,
+        "dev": p.device,
         "exp": int(time.time()) + ttl_s,
     }
     body = _b64(json.dumps(payload, separators=(",", ":")).encode())
@@ -113,6 +115,7 @@ def verify_token(token: str) -> Principal | None:
             user_id=payload.get("uid"),
             driver_id=payload.get("drv"),
             sid=payload.get("sid"),
+            device=payload.get("dev"),
         )
     except (ValueError, KeyError, TypeError, json.JSONDecodeError):
         return None

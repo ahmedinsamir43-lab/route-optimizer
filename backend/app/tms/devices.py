@@ -71,6 +71,10 @@ class DeviceRegistry:
                 dev.last_position_at = at
                 dev.last_position_source = position_source
 
+    def forget(self, driver_id: str) -> None:
+        with self._lock:
+            self._by_driver.pop(driver_id, None)
+
     def view(self, driver_id: str, now: datetime | None = None) -> dict[str, object] | None:
         at = now or datetime.now(LOCAL_TZ)
         with self._lock:

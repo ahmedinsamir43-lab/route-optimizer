@@ -54,7 +54,8 @@ export function PairDriverDialog({
     open ? "drivers" : null,
     redeemed ? 5_000 : 0,
   );
-  const device = drivers.data?.drivers.find((d) => d.id === selected)?.device ?? null;
+  const row = drivers.data?.drivers.find((d) => d.id === selected);
+  const device = row?.device ?? null;
   const [svg, setSvg] = useState<string>("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -248,41 +249,49 @@ export function PairDriverDialog({
                 <DeviceDetails device={device} />
               </div>
             ) : pairing && remaining > 0 ? (
-              <div className="flex flex-col items-center gap-3 sm:flex-row sm:items-start">
-                <div
-                  className="h-44 w-44 shrink-0 overflow-hidden rounded-xl bg-white p-1"
-                  role="img"
-                  aria-label={`QR-Code für ${pairing.driver.name}`}
-                  dangerouslySetInnerHTML={{ __html: svg }}
-                />
-                <div className="flex min-w-0 flex-col gap-2 text-sm">
-                  <p className="text-fg-muted">Kopplungscode für {pairing.driver.name}</p>
-                  <p className="font-mono text-3xl font-semibold tracking-[0.25em] text-fg tabular-nums">
-                    {pairing.code.slice(0, 3)} {pairing.code.slice(3)}
+              <>
+                {row?.device_binding && (
+                  <p className="rounded-lg border border-warn-line bg-warn-soft px-3 py-2 text-xs text-warn-text">
+                    Für {row.name} ist bereits ein Gerät gekoppelt. Wird der Code eingelöst, meldet
+                    sich das bisherige Gerät ab.
                   </p>
-                  <p className="text-xs text-fg-subtle tabular-nums">
-                    gültig noch {Math.floor(remaining / 60)}:
-                    {String(remaining % 60).padStart(2, "0")} min · nur einmal verwendbar
-                  </p>
-                  <p className="flex items-center gap-1.5 text-xs text-fg-muted" role="status">
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden /> Warte auf
-                    Fahrergerät …
-                  </p>
-                  <Button
-                    size="sm"
-                    icon={Copy}
-                    className="self-start"
-                    onClick={() => {
-                      void navigator.clipboard?.writeText(url).then(
-                        () => toast("good", "Link kopiert"),
-                        () => toast("bad", "Kopieren nicht möglich"),
-                      );
-                    }}
-                  >
-                    Link kopieren
-                  </Button>
+                )}
+                <div className="flex flex-col items-center gap-3 sm:flex-row sm:items-start">
+                  <div
+                    className="h-44 w-44 shrink-0 overflow-hidden rounded-xl bg-white p-1"
+                    role="img"
+                    aria-label={`QR-Code für ${pairing.driver.name}`}
+                    dangerouslySetInnerHTML={{ __html: svg }}
+                  />
+                  <div className="flex min-w-0 flex-col gap-2 text-sm">
+                    <p className="text-fg-muted">Kopplungscode für {pairing.driver.name}</p>
+                    <p className="font-mono text-3xl font-semibold tracking-[0.25em] text-fg tabular-nums">
+                      {pairing.code.slice(0, 3)} {pairing.code.slice(3)}
+                    </p>
+                    <p className="text-xs text-fg-subtle tabular-nums">
+                      gültig noch {Math.floor(remaining / 60)}:
+                      {String(remaining % 60).padStart(2, "0")} min · nur einmal verwendbar
+                    </p>
+                    <p className="flex items-center gap-1.5 text-xs text-fg-muted" role="status">
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden /> Warte auf
+                      Fahrergerät …
+                    </p>
+                    <Button
+                      size="sm"
+                      icon={Copy}
+                      className="self-start"
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(url).then(
+                          () => toast("good", "Link kopiert"),
+                          () => toast("bad", "Kopieren nicht möglich"),
+                        );
+                      }}
+                    >
+                      Link kopieren
+                    </Button>
+                  </div>
                 </div>
-              </div>
+              </>
             ) : pairing ? (
               <p className="text-sm text-warn-text">
                 Der Code ist abgelaufen. Bitte neuen Code erzeugen.
@@ -299,6 +308,11 @@ export function PairDriverDialog({
                 die Fahrer-App öffnet sich im Browser.
               </li>
             </ol>
+            <p className="text-xs text-fg-subtle">
+              Je Gerät ist genau ein Fahrer gekoppelt: Eine neue Kopplung beendet die bisherige des
+              Geräts und des Fahrers. Entkoppeln unter <em>Fahrer</em> → Fahrer auswählen →{" "}
+              <em>Gerät entkoppeln</em>.
+            </p>
             <p className="text-xs text-fg-subtle">
               {principal?.workspace === "demo"
                 ? "Das Fahrergerät arbeitet in Ihrer Demo-Sandbox: Rückmeldungen und Positionen erscheinen sofort in Disposition, Live-Karte und Control Tower."
