@@ -42,6 +42,8 @@ export interface Principal {
 interface Stored {
   token: string;
   principal: Principal;
+  /** Anmeldeweg: Demo, Kopplungscode der Disposition oder Benutzerkonto */
+  via?: "demo" | "pair" | "login";
 }
 
 interface SessionApi {
@@ -112,7 +114,7 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
         sid: sid ?? undefined,
         driver_id: driverId,
       });
-      apply(res);
+      apply({ ...res, via: "demo" });
       setError(null);
       return res.principal;
     },
@@ -122,7 +124,7 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
   const loginLive = useCallback(
     async (email: string, password: string) => {
       const res = await api<Stored>("POST", "auth/login", { email, password });
-      apply(res);
+      apply({ ...res, via: "login" });
       setError(null);
       return res.principal;
     },
@@ -132,7 +134,7 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
   const redeemCode = useCallback(
     async (code: string) => {
       const res = await api<Stored>("POST", "auth/pair/redeem", { code });
-      apply(res);
+      apply({ ...res, via: "pair" });
       setError(null);
       return res.principal;
     },

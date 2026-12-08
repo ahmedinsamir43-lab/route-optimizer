@@ -213,6 +213,7 @@ export function FleetMap({
           `<strong>${escapeHtml(tour.vehicle?.plate ?? "")}</strong> · ${escapeHtml(tour.number)}<br/>` +
             `${escapeHtml(tour.driver?.name ?? "")}<br/>${escapeHtml(statusLabel("live", tour.state))}` +
             (tour.delay_minutes >= 1 ? ` · +${Math.round(tour.delay_minutes)} min` : "") +
+            `<br/>Position: ${tour.position_source === "gps" ? "GPS (Fahrer-App)" : tour.execution_mode === "reported" ? "geschätzt (kein GPS)" : "simuliert"}` +
             `<br/>Letzte Meldung: ${escapeHtml(ago(tour.last_update, now))}`,
           { direction: "top", offset: [0, -14] },
         )
@@ -269,6 +270,19 @@ export function FleetMap({
     for (const t of tours) c[t.state] = (c[t.state] ?? 0) + 1;
     return c;
   }, [tours]);
+
+  // Hinweis, warum für die ausgewählte Tour (noch) keine Fahrzeugposition erscheint
+  const selectedTour = tours.find((t) => t.id === selectedTourId) ?? null;
+  const positionHint = !selectedTour
+    ? null
+    : selectedTour.status === "assigned" || !selectedTour.started
+      ? `${selectedTour.driver?.name ?? "Tour"}: Tour noch nicht gestartet – die Position erscheint, sobald der Fahrer die Tour in der Fahrer-App startet und die Standortübertragung einschaltet.`
+      : selectedTour.execution_mode === "reported" &&
+          selectedTour.position_source !== "gps" &&
+          selectedTour.status === "in_progress"
+        ? `${selectedTour.driver?.name ?? "Tour"}: keine GPS-Position empfangen – in der Fahrer-App ist die Standortübertragung aus. Angezeigt wird die letzte gemeldete Station.`
+        : null;
+  const gpsCount = tours.filter((t) => t.position_source === "gps").length;
 
   const selectCls =
     "h-8 rounded-lg border border-line bg-surface px-2 text-xs text-fg focus:border-accent focus:outline-none";
@@ -373,8 +387,19 @@ export function FleetMap({
           </div>
         )}
       </div>
+      {positionHint && (
+        <p
+          role="status"
+          className="glass absolute bottom-9 left-1/2 z-[500] w-[min(92%,30rem)] -translate-x-1/2 rounded-xl border border-line px-3 py-2 text-center text-xs text-fg"
+        >
+          {positionHint}
+        </p>
+      )}
       <div className="pointer-events-none absolute bottom-2 left-2 z-[500] rounded-md bg-black/55 px-2 py-1 text-[10px] text-white/85">
-        Simulierte Positionen · Strecken schematisch (Luftlinie)
+        {gpsCount > 0
+          ? `${gpsCount} ${gpsCount === 1 ? "Fahrzeug" : "Fahrzeuge"} mit GPS aus der Fahrer-App · übrige simuliert bzw. geschätzt`
+          : "Simulierte Positionen"}{" "}
+        · Strecken schematisch (Luftlinie)
       </div>
     </div>
   );

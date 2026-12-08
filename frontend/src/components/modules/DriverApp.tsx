@@ -75,8 +75,39 @@ function haversine(a: [number, number], b: [number, number]) {
 }
 
 /** Standortübertragung: echtes GPS des Geräts oder Simulator (Demo); über den Offline-Puffer. */
+type TrackingMode = "off" | "device" | "simulator";
+
+/** Gewählte Standortübertragung je Tour (bleibt nach Neustart der App erhalten). */
+function readTrackingMode(key: string | null): TrackingMode {
+  if (!key) return "off";
+  try {
+    const v = localStorage.getItem(key);
+    return v === "device" || v === "simulator" ? v : "off";
+  } catch {
+    return "off";
+  }
+}
+
 function useTracking(tour: DriverTour | null, query: string, onSent: (msg: string) => void) {
-  const [mode, setMode] = useState<"off" | "device" | "simulator">("off");
+  const storageKey = tour ? `tms:tracking:${tour.id}` : null;
+  const [stored, setStored] = useState<{ key: string | null; mode: TrackingMode }>(() => ({
+    key: storageKey,
+    mode: readTrackingMode(storageKey),
+  }));
+  const mode = stored.key === storageKey ? stored.mode : readTrackingMode(storageKey);
+  const setMode = useCallback(
+    (next: TrackingMode) => {
+      setStored({ key: storageKey, mode: next });
+      if (!storageKey) return;
+      try {
+        if (next === "off") localStorage.removeItem(storageKey);
+        else localStorage.setItem(storageKey, next);
+      } catch {
+        /* Speicher nicht verfügbar: Wahl gilt nur bis zum Neustart */
+      }
+    },
+    [storageKey],
+  );
   const [last, setLast] = useState<string | null>(null);
   const [position, setPosition] = useState<[number, number] | null>(null);
   const simPos = useRef<[number, number] | null>(null);
@@ -170,8 +201,15 @@ function useTracking(tour: DriverTour | null, query: string, onSent: (msg: strin
       const id = navigator.geolocation.watchPosition(
         (p) => handle(p.coords.latitude, p.coords.longitude, "driver_app", p.coords.accuracy),
         (err) => {
-          onSent(`Standort nicht verfügbar: ${err.message}`);
-          setMode("off");
+          if (err.code === err.PERMISSION_DENIED) {
+            onSent(
+              "Standortfreigabe verweigert. Bitte in den Browser- bzw. Handy-Einstellungen den Standort für diese Seite erlauben.",
+            );
+            setMode("off");
+            return;
+          }
+          // Kein Fix (z. B. in Gebäuden): Beobachtung läuft weiter
+          onSent(`GPS-Signal noch nicht verfügbar (${err.message}) – es wird weiter versucht.`);
         },
         { enableHighAccuracy: true, maximumAge: 15_000, timeout: 30_000 },
       );
@@ -196,7 +234,7 @@ function useTracking(tour: DriverTour | null, query: string, onSent: (msg: strin
     return () => window.clearInterval(id);
     // Ziel/Ursprung über Stopp-Koordinaten; Neustart nur bei Moduswechsel bzw. (Simulator) neuem Ziel
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mode, tourId, query, simTarget]);
+  }, [mode, tourId, query, simTarget, setMode]);
 
   return { mode, setMode, last, position: mode === "off" ? null : position };
 }
@@ -464,6 +502,14 @@ function TourView({
   const [notice, setNotice] = useState<string | null>(null);
   const native = useNativeApp();
   const tracking = useTracking(tour, query, setNotice);
+  const chooseTracking = (m: TrackingMode) => {
+    if (m === "device" && !("geolocation" in navigator) && !native) {
+      setNotice("Dieses Gerät stellt keine Standortbestimmung bereit");
+      return;
+    }
+    setNotice(null);
+    tracking.setMode(m);
+  };
   const started = Boolean(tour.started_at) || tour.phase === "in_progress";
   const finished = ["completed", "cancelled", "aborted"].includes(tour.status);
   // Aktueller Stopp: erster noch nicht abgeschlossener Stopp (inkl. Depotabfahrt und Rückkehr)
@@ -628,6 +674,21 @@ function TourView({
         )}
       </section>
 
+      {started && !finished && tracking.mode === "off" && (
+        <div
+          role="status"
+          className="flex items-center gap-3 rounded-xl border border-warn/40 bg-warn-soft px-3 py-2.5 text-xs text-warn-text"
+        >
+          <Satellite className="h-4 w-4 shrink-0" aria-hidden />
+          <span className="flex-1">
+            Standortübertragung ist aus – die Disposition sieht Ihre Position nicht.
+          </span>
+          <Button size="sm" variant="primary" onClick={() => chooseTracking("device")}>
+            Einschalten
+          </Button>
+        </div>
+      )}
+
       <SyncBanner stale={false} updatedAt={null} />
 
       {notice && (
@@ -734,14 +795,7 @@ function TourView({
                 key={m}
                 type="button"
                 aria-pressed={tracking.mode === m}
-                onClick={() => {
-                  if (m === "device" && !("geolocation" in navigator) && !native) {
-                    setNotice("Dieses Gerät stellt keine Standortbestimmung bereit");
-                    return;
-                  }
-                  setNotice(null);
-                  tracking.setMode(m);
-                }}
+                onClick={() => chooseTracking(m)}
                 className={`rounded-xl border py-2 text-xs font-medium ${tracking.mode === m ? "border-accent bg-accent-soft text-accent-text" : "border-line text-fg-muted hover:bg-surface-2"}`}
               >
                 {l}
@@ -1005,7 +1059,8 @@ function InstallHint() {
 
 /** Fahrer-App: Touren des Fahrers, Stoppabwicklung, Tätigkeit, Standort, Meldungen. */
 export function DriverApp() {
-  const { principal, ready, error, retry, can, loginDemo, logout, redeemCode } = useSession();
+  const { session, principal, ready, error, retry, can, loginDemo, logout, redeemCode } =
+    useSession();
   const native = useNativeApp();
   const [codeError, setCodeError] = useState<string | null>(null);
   const [redeeming, setRedeeming] = useState(false);
@@ -1095,6 +1150,19 @@ export function DriverApp() {
           </button>
         )}
       </header>
+
+      {isDriver && principal?.workspace === "demo" && session?.via === "demo" && (
+        <div className="flex flex-col gap-2 rounded-xl border border-line bg-surface-2 px-3 py-2.5 text-xs text-fg-muted">
+          <p>
+            <strong className="text-fg">Eigene Demo auf diesem Gerät.</strong> Meldungen und
+            GPS-Positionen erscheinen nicht in der Disposition an einem anderen Gerät. Für die
+            Live-Ortung dort unter <em>Fahrer → Fahrergerät koppeln</em> einen Code erzeugen.
+          </p>
+          <Button size="sm" className="self-start" onClick={() => logout("/fahrer-app")}>
+            Mit Disposition koppeln
+          </Button>
+        </div>
+      )}
 
       {!ready || redeeming ? (
         <p className="flex items-center gap-2 text-sm text-fg-subtle">
