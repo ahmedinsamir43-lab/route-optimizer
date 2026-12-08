@@ -33,6 +33,7 @@ from ..timeplan import LOCAL_TZ
 from .config import TmsConfig, apply_settings, config_to_dict, load_config
 from .dataset import Dataset
 from .demo import SIM_DAY_START, build_demo_dataset, local_dt
+from .devices import DeviceRegistry
 from .domain import (
     AuditEntry,
     Customer,
@@ -267,6 +268,8 @@ class Workspace:
     lock: threading.RLock = field(default_factory=threading.RLock)
     last_access: float = field(default_factory=_time.monotonic)
     created_at: datetime = field(default_factory=lambda: datetime.now(LOCAL_TZ))
+    # Verbindungsstatus der Fahrergeräte (nur Arbeitsspeicher)
+    devices: DeviceRegistry = field(default_factory=DeviceRegistry)
     _changes: list[Change] = field(default_factory=list)
 
     @property

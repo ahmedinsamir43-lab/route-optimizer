@@ -51,6 +51,7 @@ from .auth import (
 )
 from .commands import TmsError
 from .config import EDITABLE_SETTINGS, config_to_dict
+from .devices import client_kind
 from .domain import Role, TourStatus
 from .execution import evaluate_tour
 from .geocode import nominatim_enabled, search
@@ -158,7 +159,19 @@ Simulation = Annotated[Ctx, Depends(need("simulation"))]
 Settings = Annotated[Ctx, Depends(need("settings"))]
 Users = Annotated[Ctx, Depends(need("users"))]
 Audit = Annotated[Ctx, Depends(need("audit"))]
-DriverApp = Annotated[Ctx, Depends(need("driver_app"))]
+
+
+def _driver_app(
+    ctx: Annotated[Ctx, Depends(need("driver_app"))],
+    x_tms_client: Annotated[str | None, Header()] = None,
+) -> Ctx:
+    # Jede Anfrage eines Fahrergeräts zählt als Lebenszeichen (Gerätestatus in der Disposition)
+    if ctx.principal.role == Role.DRIVER and ctx.principal.driver_id:
+        ctx.ws.devices.seen(ctx.principal.driver_id, client_kind(x_tms_client))
+    return ctx
+
+
+DriverApp = Annotated[Ctx, Depends(_driver_app)]
 AnyUser = Annotated[Ctx, Depends(_ctx)]
 
 
@@ -322,13 +335,24 @@ class _Pairing:
     expires: float
 
 
+@dataclass
+class _Redeemed:
+    pairing: _Pairing
+    at: datetime
+    client: str
+
+
 _pairings: dict[str, _Pairing] = {}
+# eingelöste Codes: für die Bestätigung im Kopplungsdialog noch eine Weile abrufbar
+_redeemed: dict[str, _Redeemed] = {}
 _pair_lock = threading.Lock()
 
 
 def _purge_pairings(now: float) -> None:
     for code in [c for c, p in _pairings.items() if p.expires <= now]:
         del _pairings[code]
+    for code in [c for c, r in _redeemed.items() if r.pairing.expires + PAIR_TTL_S <= now]:
+        del _redeemed[code]
 
 
 @router.post("/auth/pair", status_code=201)
@@ -382,11 +406,42 @@ def app_info() -> dict[str, object]:
     }
 
 
+@router.get("/auth/pair/{code}")
+def pair_status(code: str, ctx: Dispatch) -> dict[str, object]:
+    """Stand eines Kopplungscodes für die Disposition: offen, eingelöst oder abgelaufen."""
+    p = ctx.principal
+    with _pair_lock:
+        _purge_pairings(time.time())
+        pending = _pairings.get(code)
+        redeemed = _redeemed.get(code)
+    pairing = pending or (redeemed.pairing if redeemed else None)
+    if pairing is None or pairing.workspace != p.workspace or pairing.sid != p.sid:
+        return {"code": code, "status": "expired"}
+    if redeemed is not None:
+        return {
+            "code": code,
+            "status": "redeemed",
+            "redeemed_at": redeemed.at.isoformat(),
+            "client": redeemed.client,
+            "driver_id": pairing.driver_id,
+        }
+    return {"code": code, "status": "pending", "driver_id": pairing.driver_id}
+
+
+def _mark_redeemed(code: str, pairing: _Pairing, client: str) -> None:
+    with _pair_lock:
+        _redeemed[code] = _Redeemed(pairing, datetime.now(LOCAL_TZ), client)
+
+
 @router.post("/auth/pair/redeem")
 def pair_redeem(
-    body: PairRedeemIn, request: Request, runtime: Annotated[Runtime, Depends(get_runtime)]
+    body: PairRedeemIn,
+    request: Request,
+    runtime: Annotated[Runtime, Depends(get_runtime)],
+    x_tms_client: Annotated[str | None, Header()] = None,
 ) -> dict[str, object]:
     login_limiter.check(client_ip(request), per_minute=8, per_day=0)
+    client = client_kind(x_tms_client)
     now = time.time()
     with _pair_lock:
         _purge_pairings(now)
@@ -398,6 +453,8 @@ def pair_redeem(
         driver = ws.dataset.drivers.get(pairing.driver_id)
         if driver is None:
             raise HTTPException(status_code=409, detail="Fahrer nicht mehr vorhanden")
+        ws.devices.seen(driver.id, client, paired=True)
+        _mark_redeemed(body.code, pairing, client)
         p = Principal(
             workspace="demo",
             role=Role.DRIVER,
@@ -414,6 +471,9 @@ def pair_redeem(
             raise TmsError("Fahrerkonto ist nicht (mehr) aktiv", 409)
         user.last_login = datetime.now(LOCAL_TZ)
         s.mark("users", user)
+    if user.driver_id:
+        ws.devices.seen(user.driver_id, client, paired=True)
+    _mark_redeemed(body.code, pairing, client)
     p = Principal(
         workspace="live",
         role=Role.DRIVER,
@@ -449,7 +509,7 @@ def overview(ctx: Read) -> dict[str, object]:
             "kpis": compute_kpis(s, {lv.tour.id: lv for lv in visible}, stats),
             "tours": [tour_row(lv, ds) for lv in tours],
             "vehicles": vehicle_rows(ds, lives, s.now),
-            "drivers": driver_rows(ds, lives, s.now),
+            "drivers": driver_rows(ds, lives, s.now, ctx.ws.devices),
             "notifications": [i for i in incidents if i["status"] != "resolved"],
             "depots": [
                 {"id": d.id, "name": d.name, "lat": d.location.lat, "lng": d.location.lng}
@@ -620,7 +680,10 @@ def orders(ctx: Read) -> dict[str, object]:
 def drivers(ctx: Read) -> dict[str, object]:
     with _lock(ctx):
         s = ctx.read()
-        return {"meta": _meta(s), "drivers": driver_rows(s.dataset, today_lives(s), s.now)}
+        return {
+            "meta": _meta(s),
+            "drivers": driver_rows(s.dataset, today_lives(s), s.now, ctx.ws.devices),
+        }
 
 
 @router.get("/vehicles")
@@ -1163,6 +1226,11 @@ def driver_fail(
     return _driver_response(s, tour_id)
 
 
+def _position_seen(ctx: Ctx, source: str) -> None:
+    if ctx.principal.role == Role.DRIVER and ctx.principal.driver_id:
+        ctx.ws.devices.seen(ctx.principal.driver_id, "unknown", position_source=source)
+
+
 @router.post("/driver/tours/{tour_id}/position")
 def driver_position(
     tour_id: str, body: PositionIn, ctx: DriverApp, driver_id: str | None = None
@@ -1170,6 +1238,7 @@ def driver_position(
     did = _driver_id(ctx, driver_id)
     with ctx.ws.change(ctx.actor, "position", "tour", tour_id, audit=False) as s:
         stored = ops.driver_position(s, tour_id, did, body.lat, body.lng, body.source, body.at)
+    _position_seen(ctx, body.source)
     return {"ok": True, "stored": stored, "at": s.now.isoformat()}
 
 
@@ -1182,6 +1251,7 @@ def driver_positions(
     points = [(p.lat, p.lng, p.at) for p in body.points]
     with ctx.ws.change(ctx.actor, "position", "tour", tour_id, audit=False) as s:
         stored = ops.driver_positions(s, tour_id, did, points, body.source)
+    _position_seen(ctx, body.source)
     return {"ok": True, "stored": stored, "count": len(points), "at": s.now.isoformat()}
 
 

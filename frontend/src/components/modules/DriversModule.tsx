@@ -19,6 +19,7 @@ import {
   Select,
   Textarea,
 } from "@/components/ui/Form";
+import { DeviceBadge, DeviceDetails } from "@/components/tms/DeviceStatus";
 import { DutyPanel } from "@/components/tms/DutyPanel";
 import { Dialog, Drawer } from "@/components/ui/Overlay";
 import { Pill, SimulatedBadge } from "@/components/ui/Pill";
@@ -335,7 +336,7 @@ function AbsenceDialog({
 export function DriversModule() {
   const { can } = useSession();
   const { refresh } = useTms();
-  const drivers = useResource<{ meta: Meta; drivers: DriverRow[] }>("drivers", 30_000);
+  const drivers = useResource<{ meta: Meta; drivers: DriverRow[] }>("drivers", 15_000);
   const depots = useResource<{ depots: DepotFull[] }>("depots");
   const vehicles = useResource<{ vehicles: VehicleRow[] }>("vehicles");
   const [filter, setFilter] = useState<"active" | "inactive" | "all">("active");
@@ -454,6 +455,11 @@ export function DriversModule() {
                   ),
                 },
                 {
+                  key: "geraet",
+                  label: "Gerät",
+                  render: (d) => <DeviceBadge device={d.device} />,
+                },
+                {
                   key: "tour",
                   label: "Tour heute",
                   render: (d) => (
@@ -544,6 +550,12 @@ export function DriversModule() {
                 </div>
               )}
             </dl>
+            <section className="flex flex-col gap-2 rounded-xl border border-line p-3">
+              <h3 className="text-xs font-semibold tracking-wide text-fg-subtle uppercase">
+                Fahrergerät
+              </h3>
+              <DeviceDetails device={current.device} />
+            </section>
             {can("dispatch") && current.active && (
               <Button
                 size="sm"

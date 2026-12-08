@@ -166,9 +166,23 @@ export interface VehicleRow {
   notes: string | null;
 }
 
+/** Verbindungsstatus des Fahrergeräts (reale Uhrzeit, nur Arbeitsspeicher des Servers). */
+export interface DeviceInfo {
+  client: "android" | "browser" | "unknown";
+  paired_at: string | null;
+  paired_seconds_ago: number | null;
+  last_seen: string;
+  seen_seconds_ago: number;
+  state: "online" | "idle" | "offline";
+  gps_seconds_ago: number | null;
+  gps_source: string | null;
+  gps_active: boolean;
+}
+
 export interface DriverRow {
   id: string;
   name: string;
+  device?: DeviceInfo | null;
   depot_id: string;
   status: string;
   absence_reason: string | null;

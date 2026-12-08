@@ -31,6 +31,8 @@ async function proxy(request: NextRequest, method: Method): Promise<Response> {
   if (password) headers.set("X-App-Password", password);
   const authorization = request.headers.get("authorization");
   if (authorization && tms) headers.set("Authorization", authorization);
+  const client = request.headers.get("x-tms-client");
+  if (client === "android-app" || client === "browser") headers.set("X-TMS-Client", client);
   const forwarded = request.headers.get("x-forwarded-for");
   if (forwarded) headers.set("X-Forwarded-For", forwarded);
 

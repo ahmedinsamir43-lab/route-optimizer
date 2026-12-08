@@ -1,16 +1,26 @@
 "use client";
 
-import { Copy, Download, Link2, RefreshCw, Smartphone } from "lucide-react";
+import { CheckCircle2, Copy, Download, Link2, Loader2, RefreshCw, Smartphone } from "lucide-react";
 import QRCode from "qrcode";
 import { useCallback, useEffect, useState } from "react";
 
 import { Button, Field, Select } from "@/components/ui/Form";
+import { DeviceDetails } from "@/components/tms/DeviceStatus";
 import { QrSvg } from "@/components/tms/InstallApp";
 import { Dialog } from "@/components/ui/Overlay";
 import { api } from "@/lib/tms/api";
 import { useResource, useToast } from "@/lib/tms/hooks";
 import { useSession } from "@/lib/tms/session";
 import type { DriverRow } from "@/lib/tms/types";
+
+interface PairStatus {
+  code: string;
+  status: "pending" | "redeemed" | "expired";
+  redeemed_at?: string;
+  client?: "android" | "browser" | "unknown";
+}
+
+const CLIENT_LABEL = { android: "Android-App", browser: "Browser", unknown: "Fahrer-App" };
 
 interface Pairing {
   code: string;
@@ -35,9 +45,16 @@ export function PairDriverDialog({
 }) {
   const { principal } = useSession();
   const toast = useToast();
-  const drivers = useResource<{ drivers: DriverRow[] }>(open ? "drivers" : null);
   const [selected, setSelected] = useState(driverId ?? "");
   const [pairing, setPairing] = useState<Pairing | null>(null);
+  const [status, setStatus] = useState<PairStatus | null>(null);
+  const redeemed = status?.status === "redeemed" && status.code === pairing?.code;
+  // nach erfolgreicher Kopplung Gerätestatus laufend aktualisieren
+  const drivers = useResource<{ drivers: DriverRow[] }>(
+    open ? "drivers" : null,
+    redeemed ? 5_000 : 0,
+  );
+  const device = drivers.data?.drivers.find((d) => d.id === selected)?.device ?? null;
   const [svg, setSvg] = useState<string>("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -50,6 +67,7 @@ export function PairDriverDialog({
   const remaining = pairing
     ? Math.max(0, Math.round((new Date(pairing.expires_at).getTime() - now) / 1000))
     : 0;
+  const valid = remaining > 0;
 
   const create = useCallback(async (id: string) => {
     if (!id) return;
@@ -57,6 +75,7 @@ export function PairDriverDialog({
     setError(null);
     try {
       const p = await api<Pairing>("POST", "auth/pair", { driver_id: id });
+      setStatus(null);
       setPairing(p);
       setNow(Date.now());
       setSvg(
@@ -82,8 +101,28 @@ export function PairDriverDialog({
     return () => window.clearInterval(id);
   }, [pairing]);
 
+  // Prüfen, ob das Gerät den Code eingelöst hat (alle 3 s, bis gekoppelt oder abgelaufen)
+  useEffect(() => {
+    if (!pairing || redeemed || !valid) return;
+    let cancelled = false;
+    const check = () =>
+      api<PairStatus>("GET", `auth/pair/${pairing.code}`).then(
+        (r) => {
+          if (!cancelled) setStatus(r);
+        },
+        () => undefined,
+      );
+    void check();
+    const id = window.setInterval(() => void check(), 3_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [pairing, redeemed, valid]);
+
   const close = () => {
     setStep("pair");
+    setStatus(null);
     setPairing(null);
     setSvg("");
     setError(null);
@@ -178,6 +217,7 @@ export function PairDriverDialog({
                   placeholder={drivers.loading ? "Fahrer werden geladen …" : "Fahrer wählen …"}
                   onChange={(e) => {
                     setSelected(e.target.value);
+                    setStatus(null);
                     setPairing(null);
                     setSvg("");
                   }}
@@ -192,7 +232,22 @@ export function PairDriverDialog({
               </p>
             )}
 
-            {pairing && remaining > 0 ? (
+            {pairing && redeemed ? (
+              <div
+                role="status"
+                className="flex flex-col gap-2 rounded-xl border border-good-line bg-good-soft p-3"
+              >
+                <p className="flex items-center gap-2 text-sm font-semibold text-good-text">
+                  <CheckCircle2 className="h-5 w-5" aria-hidden /> Gerät gekoppelt
+                </p>
+                <p className="text-xs text-fg-muted">
+                  {pairing.driver.name} · {CLIENT_LABEL[status?.client ?? "unknown"]}. Der
+                  Verbindungsstatus erscheint unter <em>Fahrer</em> (Spalte „Gerät“) und auf der
+                  Live-Karte.
+                </p>
+                <DeviceDetails device={device} />
+              </div>
+            ) : pairing && remaining > 0 ? (
               <div className="flex flex-col items-center gap-3 sm:flex-row sm:items-start">
                 <div
                   className="h-44 w-44 shrink-0 overflow-hidden rounded-xl bg-white p-1"
@@ -208,6 +263,10 @@ export function PairDriverDialog({
                   <p className="text-xs text-fg-subtle tabular-nums">
                     gültig noch {Math.floor(remaining / 60)}:
                     {String(remaining % 60).padStart(2, "0")} min · nur einmal verwendbar
+                  </p>
+                  <p className="flex items-center gap-1.5 text-xs text-fg-muted" role="status">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden /> Warte auf
+                    Fahrergerät …
                   </p>
                   <Button
                     size="sm"

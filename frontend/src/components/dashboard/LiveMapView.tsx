@@ -1,6 +1,9 @@
 "use client";
 
+import { Smartphone } from "lucide-react";
+
 import { PageHeader } from "@/components/shell/AppShell";
+import { DeviceDetails } from "@/components/tms/DeviceStatus";
 import { Pill, SimulatedBadge } from "@/components/ui/Pill";
 import { ErrorState, Skeleton } from "@/components/ui/States";
 import { statusLabel } from "@/i18n";
@@ -17,6 +20,8 @@ export function LiveMapView() {
   if (error && !overview) return <ErrorState message={error} onRetry={refresh} />;
   const active = overview?.tours.filter((t) => t.status !== "assigned") ?? [];
   const row = overview?.tours.find((t) => t.id === selected) ?? null;
+  const deviceOf = (driverId: string | undefined) =>
+    overview?.drivers.find((d) => d.id === driverId)?.device ?? null;
   return (
     <>
       <PageHeader
@@ -76,6 +81,9 @@ export function LiveMapView() {
                 <dt className="text-fg-subtle">Offene Stopps</dt>
                 <dd>{row.stops_total - row.stops_done}</dd>
               </dl>
+              <div className="mt-3 border-t border-line pt-3">
+                <DeviceDetails device={deviceOf(row.driver?.id)} />
+              </div>
             </div>
           ) : null}
           <ul className="min-h-0 flex-1 divide-y divide-line overflow-y-auto">
@@ -101,6 +109,12 @@ export function LiveMapView() {
                       {t.driver?.name} · {t.next_stop ? `→ ${t.next_stop.city}` : "abgeschlossen"}
                     </span>
                   </span>
+                  {deviceOf(t.driver?.id)?.state === "online" && (
+                    <Smartphone
+                      className="h-3.5 w-3.5 shrink-0 text-good-text"
+                      aria-label="Fahrergerät verbunden"
+                    />
+                  )}
                   <span className="text-fg-subtle tabular-nums">
                     {Math.round(t.progress * 100)} %
                   </span>

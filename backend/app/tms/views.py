@@ -7,6 +7,7 @@ from datetime import datetime
 from . import duty
 from .analytics import utilization
 from .dataset import Dataset
+from .devices import DeviceRegistry
 from .domain import DriverStatus, LiveState, OrderStatus, Tour, TourStatus, VehicleAvailability
 from .geo import nearest
 from .live import StopState, TourLive
@@ -185,7 +186,10 @@ def _group(lives: dict[str, TourLive], attr: str) -> dict[str, list[TourLive]]:
 
 
 def driver_rows(
-    ds: Dataset, lives: dict[str, TourLive], now: datetime | None = None
+    ds: Dataset,
+    lives: dict[str, TourLive],
+    now: datetime | None = None,
+    devices: DeviceRegistry | None = None,
 ) -> list[dict[str, object]]:
     grouped = _group(lives, "driver_id")
     rows = []
@@ -230,6 +234,7 @@ def driver_rows(
             {
                 "id": d.id,
                 "name": d.name,
+                "device": devices.view(d.id) if devices is not None else None,
                 "phone": d.phone,
                 "email": d.email,
                 "depot_id": d.depot_id,

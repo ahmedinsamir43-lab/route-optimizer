@@ -1,3 +1,4 @@
+import { isNativeApp } from "./native";
 import type { Finance, FinancePeriod, Overview, TourDetail } from "./types";
 
 /**
@@ -43,7 +44,11 @@ export async function api<T>(
   path: string,
   body?: unknown,
 ): Promise<T> {
-  const headers: Record<string, string> = { Accept: "application/json" };
+  const headers: Record<string, string> = {
+    Accept: "application/json",
+    // Geräteart für den Verbindungsstatus in der Disposition
+    "X-TMS-Client": isNativeApp() ? "android-app" : "browser",
+  };
   if (token) headers.Authorization = `Bearer ${token}`;
   if (body !== undefined) headers["Content-Type"] = "application/json";
   let response: Response;
