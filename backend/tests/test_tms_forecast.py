@@ -153,3 +153,33 @@ def test_long_leg_does_not_trigger_pointless_pre_break() -> None:
     schedule = simulate([0, 1], duration, [0.0, 15.0], cfg)
     assert len(schedule.breaks) == 1
     assert schedule.breaks[0].start == start + timedelta(minutes=210)
+
+
+def test_reroute_when_gps_left_arrived_stop() -> None:
+    """Stopp noch als „angekommen“ gemeldet, GPS weit entfernt: Restplan ab GPS-Position."""
+    cfg = load_config()
+    ds = build_demo_dataset(DAY)
+    for tour in sorted(ds.tours.values(), key=lambda x: x.id):
+        at = tour.planned_start + timedelta(minutes=5)  # Beladung am Depot
+        t = tour.model_copy(deep=True)
+        take_over(t, at, cfg)
+        if t.stops[0].exec_status != "arrived":
+            continue
+        base = evaluate_tour(t, at, cfg)
+        add_ping(t, at, FAR_AWAY[0], FAR_AWAY[1], "driver_app")
+        live = evaluate_tour(t, at + timedelta(minutes=1), cfg)
+        assert live.forecast is not None and live.forecast.source == "gps"
+        assert "departure_unconfirmed" in live.events and live.state.value == "critical"
+        assert live.activity == "driving"
+        nxt = live.stops[1]
+        assert nxt.arrival is not None and base.stops[1].arrival is not None
+        assert nxt.arrival > base.stops[1].arrival + timedelta(hours=1)
+        # dieselbe Position nahe am Depot: kein Neuberechnen, Beladung läuft weiter
+        near = tour.model_copy(deep=True)
+        take_over(near, at, cfg)
+        depot = near.stops[0].location
+        add_ping(near, at, depot.lat + 0.001, depot.lng, "driver_app")
+        calm = evaluate_tour(near, at + timedelta(minutes=1), cfg)
+        assert "departure_unconfirmed" not in calm.events and calm.activity == "loading"
+        return
+    raise AssertionError("keine Tour mit laufender Beladung gefunden")

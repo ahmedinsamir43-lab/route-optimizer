@@ -422,6 +422,7 @@ const EVENT_TEXT: Record<string, string> = {
   unplanned_stop: "ungeplanter Halt",
   not_started: "Tour nicht gestartet",
   duty_overrun: "voraussichtliche Arbeitszeitüberschreitung",
+  departure_unconfirmed: "Abfahrt nicht gemeldet (GPS außerhalb des Stopps)",
 };
 
 /** Live-Status: Position, Abweichung, nächster Stopp mit ETA, Kontakt. */

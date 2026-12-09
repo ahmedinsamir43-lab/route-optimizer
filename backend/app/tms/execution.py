@@ -62,6 +62,7 @@ MAX_PINGS = 300
 STANDSTILL_MINUTES = 20.0
 STANDSTILL_RADIUS_KM = 0.3
 NOT_STARTED_GRACE_MIN = 15.0
+STOP_RADIUS_KM = 3.0  # GPS-Abstand, ab dem ein „angekommener“ Stopp als verlassen gilt
 
 # Tagesgrenzen für die Prognose (Minuten): (Hinweis ab, Verstoß über)
 DRIVE_DAY_WARN, DRIVE_DAY_LIMIT = 540.0, 600.0  # Art. 6 Abs. 1 VO (EG) 561/2006: 9 h / 10 h
@@ -652,25 +653,45 @@ def _evaluate_reported(tour: Tour, at: datetime, config: TmsConfig) -> TourLive:
         previous = stop
         first_open = False
 
-    # Neuberechnung ab GPS-Position: Fahrzeug unterwegs zum nächsten offenen Stopp
+    # Neuberechnung ab GPS-Position: Fahrzeug unterwegs zum nächsten offenen Stopp. Steht
+    # ein Stopp noch auf „angekommen“, die GPS-Position liegt aber deutlich davon entfernt,
+    # ist das Fahrzeug offenbar ohne Abfahrtsmeldung weitergefahren.
     gps_forecast: Forecast | None = None
-    if (
-        phase == "in_progress"
-        and last_ping is not None
-        and first_open_k is not None
-        and first_open_k > 0
-        and first_cursor is not None
-        and last_ping.at >= first_cursor
-        and not any(s.exec_status == "arrived" for s in stops)
-    ):
+    arrived_k = next((k for k, s in enumerate(stops) if s.exec_status == "arrived"), None)
+    left_unconfirmed = False
+    if arrived_k is not None and last_ping is not None and phase == "in_progress":
+        here = stops[arrived_k]
+        left_unconfirmed = (
+            here.actual_arrival is None or last_ping.at >= here.actual_arrival
+        ) and haversine_km(
+            last_ping.lat, last_ping.lng, here.location.lat, here.location.lng
+        ) > STOP_RADIUS_KM
+    next_open_k = next((k for k, s in enumerate(stops) if s.exec_status == "open"), None)
+    reroute_from: int | None = None
+    if phase == "in_progress" and last_ping is not None:
+        if (
+            arrived_k is None
+            and first_open_k is not None
+            and first_open_k > 0
+            and first_cursor is not None
+            and last_ping.at >= first_cursor
+        ):
+            reroute_from = first_open_k
+        elif left_unconfirmed and arrived_k is not None and next_open_k == arrived_k + 1:
+            reroute_from = next_open_k
+    if reroute_from is not None and last_ping is not None:
         rest_states, gps_forecast = _gps_rest(
-            tour, first_open_k, at, (last_ping.lat, last_ping.lng), pending_break, config
+            tour, reroute_from, at, (last_ping.lat, last_ping.lng), pending_break, config
         )
-        states[first_open_k:] = rest_states
+        states[reroute_from:] = rest_states
+        if left_unconfirmed and arrived_k is not None:
+            events.append("departure_unconfirmed")
 
     # Position
     done_stops = [s for s in stops if s.exec_status in DONE or s.exec_status == "arrived"]
     current = next((s for s in stops if s.exec_status == "arrived"), None)
+    if left_unconfirmed:
+        current = None  # GPS zeigt: Fahrzeug hat den Stopp verlassen
     next_open = next((s for s in stops if s.exec_status not in (*DONE, "arrived")), None)
     position_source = "estimated"
     if last_ping is not None:
